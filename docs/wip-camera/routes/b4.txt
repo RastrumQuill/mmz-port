@@ -1,0 +1,30 @@
+0 warp mmz:base
+10 cheat invincible 1
+10 cheat noenemies 1
+70 LEFT
+650 -
+650 -
+680 -
+680 UP
+980 -
+980 -
+1010 -
+1010 LEFT
+1410 -
+1410 RIGHT
+1830 -
+1830 -
+1850 -
+1850 DOWN
+2250 -
+2250 -
+2280 -
+2280 RIGHT
+2480 -
+2480 LEFT
+2720 -
+2720 -
+2740 -
+2740 DOWN
+3040 -
+3041 end
