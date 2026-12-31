@@ -179,6 +179,7 @@ static void apply(const char *key, const char *value) {
 	else if (!strcmp(key, "view_height")) settings.viewH = atoi(value);
 	else if (!strcmp(key, "view_window_height")) settings.viewHeight = atoi(value);
 	else if (!strcmp(key, "hud_edges")) settings.hudEdges = atoi(value);
+	else if (!strncmp(key, "area_zoom_", 10)) { int n = atoi(key + 10), v = atoi(value); if (n >= 0 && n < 16) settings.areaZoom[n] = v < 160 ? 0 : v > 1440 ? 1440 : v; }
 	else if (!strcmp(key, "fit_rooms")) settings.fitRooms = atoi(value);   /* (the older fit_small_rooms and fit_one_screen_rooms are ignored) */
 	else if (!strcmp(key, "crop_unreachable")) settings.cropUnreach = atoi(value);
 	else if (!strcmp(key, "fill_gaps")) settings.fillGaps = atoi(value);
@@ -245,6 +246,8 @@ void settings_save(void) {
 	           "fit_rooms = %d\nfill_gaps = %d\n", settings.fitRooms, settings.fillGaps);
 	fprintf(f, "# 1: the wide view stops where the GBA camera can never go (from the collision); shorter than the view: zoomed in to fill the window\n"
 	           "crop_unreachable = %d\n", settings.cropUnreach);
+	fprintf(f, "# area_zoom_N: the most world pixels from top to bottom in level N (0 or missing: chosen automatically)\n");
+	for (int i = 0; i < 16; i++) if (settings.areaZoom[i]) fprintf(f, "area_zoom_%d = %d\n", i, settings.areaZoom[i]);
 	fprintf(f, "\n# CPU time the game gets per frame, percent of the GBA's (100: the GBA's slowdown)\ncpu_speed = %d\n", settings.cpuSpeed);
 	fprintf(f, "\n# 1: write mmz.log next to this file (for reporting problems)\nlog = %d\n", settings.log);
 	fprintf(f, "\n# F12 report, Share: the Email address and the Discord invite / channel link (empty: none)\n"

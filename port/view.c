@@ -1617,10 +1617,11 @@ static void render_row(int vy) {
  * still where the room ends. When the room, its limits or the zoom change
  * without a cut, both go to their new values together in EASE frames.
  */
-#define FIT_COVER 0.75
+#define FIT_COVER 0.80
 #define EASE 24
 int view_asked_w, view_asked_h;
 int view_fit_w, view_fit_h;   /* the zoom wanted here; 0: the size asked for */
+int view_zoom_area = -1, view_zoom_auto;   /* the level whose zoom is shown (-1: a small room, or none), its automatic height */
 int view_fit_gba;             /* a room of one GBA screen: the GBA picture */
 static int fitNow, fitCut;    /* the view's height now; the next change is a cut */
 
@@ -1658,7 +1659,7 @@ static double fit_cover(int w, int h) {
 
 static void fit_target(void) {
 	static u32 key = ~0u; static int kw, kh, areaH_;
-	view_fit_w = view_fit_h = view_fit_gba = 0;
+	view_fit_w = view_fit_h = view_fit_gba = 0; view_zoom_area = -1;
 	int aw = view_asked_w, ah = view_asked_h;
 	if (roomX1 < 0 || !aw || !settings.fitRooms) return;
 	int cells = 0;
@@ -1680,6 +1681,9 @@ static void fit_target(void) {
 			fprintf(stderr, "fit: frame %ld area %d: view height %d of %d (%.0f%% filled)\n", frameCount, areaCur, areaH_, ah, c * 100);
 		}
 		H = areaH_;
+		view_zoom_area = areaCur & 15; view_zoom_auto = H;
+		if (settings.areaZoom[view_zoom_area]) H = settings.areaZoom[view_zoom_area];   /* the player's own choice for this level */
+		if (H > ah) H = ah;
 	}
 	if (H < SCREEN_H) H = SCREEN_H;
 	view_fit_h = H; view_fit_w = H * aw / ah;

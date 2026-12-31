@@ -53,6 +53,7 @@ static void fill_status(void) {
 
 }
 
+extern "C" int view_zoom_area, view_zoom_auto;
 struct DebugState debug = { 0, 0, 0, 0x1F, 0, 0 };
 
 static SDL_Window *sWindow;
@@ -372,8 +373,8 @@ static void settings_window() {
 			SDL_SetWindowFullscreen(sWindow, fs ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
 		}
 		static const char *const views[VIEW_MODES] = {
-			"GBA (240x160)", "x2 (480x320)", "x3 (720x480)", "x4 (960x640)",
-			"Mega Man X (256x224)", "Custom", "Window (fit to the window's shape)",
+			"GBA (240x160)", "2x (480x320)", "3x (720x480) - not supported", "4x (960x640) - not supported",
+			"SNES (256x224)", "Custom", "Window (fit to the window's shape)",
 		};
 		ImGui::SetNextItemWidth(260);
 		ImGui::Combo("View", &settings.viewMode, views, VIEW_MODES);
@@ -391,7 +392,16 @@ static void settings_window() {
 		int vw, vh, ww, wh;
 		SDL_GetRendererOutputSize(sRenderer, &ww, &wh);
 		settings_view_size(ww, wh, &vw, &vh);
-		ImGui::TextDisabled("Showing %dx%d of the world in stages (%.2fx the GBA's area).", vw, vh, vw * vh / (240.0 * 160));
+		ImGui::TextDisabled("Up to %dx%d of the world in stages (%.2fx the GBA's area).", vw, vh, vw * vh / (240.0 * 160));
+		if (vw > 480 || vh > 320)
+			ImGui::TextColored(ImVec4(1, .7f, .3f, 1), "This probably doesn't work: larger than 2x (480x320) is not supported.\nExpect black areas, wrong graphics and changed enemy behaviour.");
+		if (settings.fitRooms && view_zoom_area >= 0) {   // this level's zoom
+			int *z = &settings.areaZoom[view_zoom_area], v = *z ? *z : view_zoom_auto;
+			if (v > vh) v = vh;
+			ImGui::SetNextItemWidth(260);
+			if (ImGui::SliderInt("Zoom in this level", &v, 160, vh, *z ? "%d pixels high" : "automatic (%d)")) *z = v & ~1;
+			if (*z) { ImGui::SameLine(); if (ImGui::SmallButton("Automatic")) *z = 0; }
+		}
 		bool he = settings.hudEdges;
 		{
 			static const int speeds[] = { 100, 200, 400, 800 };
