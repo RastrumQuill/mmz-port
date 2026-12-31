@@ -31,6 +31,7 @@
 #include "ui.h"
 #include "settings.h"
 #include <SDL.h>
+#include "layerfx.h"
 
 #define io ((u8 *)0x04000000)
 #define pal ((u8 *)0x05000000)
@@ -332,13 +333,37 @@ static void find_fx(void) {
  */
 #define MAX_CACHE 32
 struct GfxCache {
-	int key; u8 tv[0x10000]; u8 own[0x10000]; u16 tp[256]; u8 palOwn[256];
-	int seen; u16 seenP[256];     /* the colours the game last showed with this pair loaded (it darkens / animates the ROM's) */
-	int tilesFrame; u8 tilesLive[4];   /* per char block, this frame: its own tiles are what video memory holds */
+	int key; u8 tv[0x10000]; u8 own[0x10000];   /* own: 1 the pair's, 2 only other sets of the area have it */
+	u16 tp[256]; u8 palOwn[256];
 };
 static struct GfxCache gcache[MAX_CACHE];
 static int nCache, cacheArea = -1;
 
+/* what any set used in the area loads: a chunk whose own pair does not load a
+   tile or colour that others do shows what was there before (the game never
+   shows such a place): blank here */
+static u8 areaOwn[0x10000], areaPalOwn[256];
+static void area_owned(int area) {
+	static u32 done = ~0u;
+	const u8 *d = area_desc(area), *g = (const u8 *)(uintptr_t)*(u32 *)(d + 0x74);
+	if (done == (u32)(uintptr_t)d) return;
+	done = (u32)(uintptr_t)d;
+	static u8 a[0x10000], b[0x10000];
+	static u16 pa[256], pb[256];
+	u32 used = 0;
+	for (int r = 0; r < g[3]; r++) for (int c = 0; c < g[2]; c++) { int v = g[4 + (r << g[0]) + c]; used |= 1u << (v >> 4) | 1u << (v & 15); }
+	memset(areaOwn, 0, sizeof areaOwn); memset(areaPalOwn, 0, sizeof areaPalOwn);
+	for (int set = 0; set < 14; set++) {
+		if (!(used >> set & 1)) continue;
+		const u8 *sd = set_desc(area, set);
+		memset(a, 0, sizeof a); memset(b, 0xFF, sizeof b);
+		memset(pa, 0, sizeof pa); memset(pb, 0xFF, sizeof pb);
+		load_set_tiles(sd, a); load_set_tiles(sd, b);
+		load_set_pal(sd + 0xC, pa); load_set_pal(sd + 0xC, pb);
+		for (int i = 0; i < 0x10000; i++) areaOwn[i] |= a[i] == b[i];
+		for (int i = 0; i < 256; i++) areaPalOwn[i] |= pa[i] == pb[i];
+	}
+}
 static int cache_get(int area, int hi, int lo) {
 	int key = area << 8 | hi << 4 | lo;
 	for (int i = 0; i < nCache; i++)
@@ -356,8 +381,10 @@ static int cache_get(int area, int hi, int lo) {
 	load_set_pal(dh + 0xC, pb); load_set_pal(dl + 0xC, pb);
 	for (int i = 0; i < 0x10000; i++) c->own[i] = c->tv[i] == b[i];
 	for (int i = 0; i < 256; i++) c->palOwn[i] = c->tp[i] == pb[i];
+	area_owned(area);
+	for (int i = 0; i < 0x10000; i++) if (!c->own[i] && areaOwn[i]) { c->own[i] = 2; c->tv[i] = 0; }
+	for (int i = 0; i < 256; i++) if (!c->palOwn[i] && areaPalOwn[i]) { c->palOwn[i] = 2; c->tp[i] = 0; }
 	c->key = key;
-	c->seen = 0; c->tilesFrame = -1;
 	return nCache++;
 }
 
@@ -392,18 +419,24 @@ struct Layer {
 	int scx, scy;                 /* the layer's scroll speed (0x100: the stage's) */
 	s32 pdx, pdy;                 /* backdrop: its shift for the view's own camera (the view's centre, not the GBA screen's) */
 };
-static struct Layer layers[4];    /* by BG */
+static struct Layer layers[4];    /* by BG: as the GBA has them */
 static int stageBg[4];            /* BGs a stage layer is on (drawn natively or not) */
 static int vramRepeat[4];         /* a BG not drawn natively: its tilemap repeats over the view */
 int view_stage_mask;
 
+static const struct LayerFx *layer_fx(const struct LayerFx *t, int n, u32 addr) {
+	addr &= ~1u;
+	for (int i = 0; i < n; i++) if (t[i].addr == addr) return &t[i];
+	return NULL;
+}
 /* layers whose draw handler does not keep the BG's tilemap as the level
    (effects that fill it with something else): the GBA's BG, repeated */
 static int handler_native(u32 draw, u32 update) {
 	draw &= ~1u; update &= ~1u;
 	if (!draw) return 0;
-	if (draw == 0x0800AA44u || draw == 0x0800AC90u) return 0;   /* m3 effect layer, tile-animation layer */
-	if (update == 0x0800A474u || update == 0x0800A870u) return 0;   /* still screens (metatile 0x79C / 0x80 fill) */
+	const struct LayerFx *u = layer_fx(kUpdateFx, sizeof kUpdateFx / sizeof *kUpdateFx, update);
+	const struct LayerFx *d = layer_fx(kDrawFx, sizeof kDrawFx / sizeof *kDrawFx, draw);
+	if ((u && u->flags & LF_HIDE) || (d && d->flags & LF_HIDE)) return 0;
 	return 1;
 }
 
@@ -411,8 +444,6 @@ static int areaCur;
 static s32 areaPxL, areaPxT;      /* the area's top-left, global pixels */
 static int areaW, areaH;          /* chunks */
 
-extern int view_labels;
-static int label_layers(int cx, int cy);
 
 /* a backdrop layer's painting: the chunks of its layout connected to the one
    under the GBA screen's centre (or the nearest drawn one) */
@@ -456,11 +487,12 @@ static int backdrop_painting(struct Layer *L) {
 	return 1;
 }
 
+static int L_nonnative;           /* BGs whose handler shows an effect, not the level: drawn from video memory over the whole view */
 static int find_layers(void) {
 	memset(layers, 0, sizeof layers);
 	memset(stageBg, 0, sizeof stageBg);
 	memset(vramRepeat, 0, sizeof vramRepeat);
-	view_stage_mask = 0;
+	view_stage_mask = 0; L_nonnative = 0;
 	u16 dispcnt = BGREGS[0];
 	if ((dispcnt & 7) != 0) return 0;
 	areaCur = CUR_AREA & 0x7F;
@@ -486,15 +518,9 @@ static int find_layers(void) {
 		   the game turns a BG on, its tiles are loaded after the picture: its
 		   registers and tiles are the next frame's) */
 		int gbaOn = (dispcnt & (0x100 << bg)) && (R16(0, 0) & (0x100 << bg));
-		/* (a layer off on the GBA screen is not drawn: its tiles are loaded only
-		   when its handler turns it on, and its priority is unknown until then;
-		   drawn from what video memory holds it showed flat bands and garbage
-		   (m1's corridor). MMZ_OFF_LAYERS=1: drawn anyway, to work on it) */
-		static int offLayers = -1;
-		if (offLayers < 0) offLayers = getenv("MMZ_OFF_LAYERS") != NULL;
-		if (!gbaOn && !offLayers && !view_labels) continue;
+		if (!gbaOn) continue;   /* (what other chunks have there: chunk_look) */
 		if (!rom_ptr(td) || !rom_ptr(ch) || !rom_ptr(mp)) continue;
-		if (gbaOn && !handler_native(*(u32 *)(s + 4), *(u32 *)s)) continue;
+		if (!handler_native(*(u32 *)(s + 4), *(u32 *)s)) { L_nonnative |= 1 << bg; continue; }
 		struct Layer L = { 0 };
 		L.gbaOn = gbaOn;
 		/* the label: BGCNT as the layer's setup writes it (s+0x58 | s+0x5C | 0x6044, sub_08007850) */
@@ -507,16 +533,13 @@ static int find_layers(void) {
 		L.idx = k; L.bg = bg;
 		L.backdrop = *(s32 *)(s + 0x44) != 0x100 || *(s32 *)(s + 0x48) != 0x100;
 		L.scx = *(s32 *)(s + 0x44); L.scy = *(s32 *)(s + 0x48);
+		{ const struct LayerFx *u = layer_fx(kUpdateFx, sizeof kUpdateFx / sizeof *kUpdateFx, *(u32 *)s);
+		  if (u && u->flags & LF_POSFIX) { L.scx = L.scy = 0; L.backdrop = 1; } }
 		/* the position the GBA picture was drawn with (the registers latched for
 		   this picture; the struct may already hold the next frame's) */
 		L.x = *(s32 *)(s + 0x14); L.y = *(s32 *)(s + 0x18);
-		if (gbaOn) {
-			L.x += wrap_delta(R16(0, 0x10 + bg * 4) & 0x1FF, L.x);
-			L.y += wrap_delta(R16(0, 0x12 + bg * 4) & 0x1FF, L.y);
-		} else {   /* (its draw handler does not run: the game's scroll rule, from the screen's position) */
-			const s32 *pos = (const s32 *)(s + 0x34), *sc = (const s32 *)(s + 0x44), *of = (const s32 *)(s + 0x4C);
-			L.x = (pos[0] * sc[0] >> 8) + of[0]; L.y = (pos[1] * sc[1] >> 8) + of[1];
-		}
+		L.x += wrap_delta(R16(0, 0x10 + bg * 4) & 0x1FF, L.x);
+		L.y += wrap_delta(R16(0, 0x12 + bg * 4) & 0x1FF, L.y);
 		L.tiles = (const u16 *)(uintptr_t)td;
 		L.chunks = (const u16 *)(uintptr_t)ch;
 		L.map = (const u8 *)(uintptr_t)mp;
@@ -552,7 +575,7 @@ static int native_entry(const struct Layer *L, s32 lx, s32 ly, u16 *out, int *fy
 		mt = MT[row * L->mtCols + col];
 		/* labels: a part of the area the game has not built into its buffer
 		   yet (0) is the level data's (the area's own layout) */
-		if (!mt && view_labels && L->w) {
+		if (!mt && L->w) {
 			s32 W = L->w * 240, H = L->h * 160;
 			if (lx < W && ly < H) {
 				int cid = L->map[4 + (ly / 160) * L->stride + lx / 240];
@@ -591,15 +614,17 @@ static s32 extL, extT, extR, extB;                     /* drawn region: room box
 static s32 gbaGX, gbaGY;                               /* the GBA screen's top-left, global px */
 
 /* The area's pieces: chunks joined by a level step of at most 1 (where the
-   game's camera moves freely). A room is the pieces the camera reaches
-   without a cut: adjacent pieces of MERGE_MIN chunks or more are one room
-   from the start (a corridor and the hall next to it); a smaller piece (a
-   door's room, a shaft) joins when the camera walks into it, and only a cut
-   (a door, a teleport, an area / above-below ground change) starts a new
-   room. So the drawn region never changes while you walk through a level. */
+   game's camera moves freely). A room is a piece of MERGE_MIN chunks or more
+   with the pieces of that size next to it (a corridor and the hall it leads
+   to), or a smaller piece alone: a boss's room, a door's room, a shaft, which
+   the game's camera only enters and leaves through a door. The room changes
+   only when the camera's chunk is in another one; while it does, the room left
+   stays drawn until the GBA screen is out of it. */
 #define MERGE_MIN 3
 static short piece[128][128];
 static int pieceSize[4096], nPieces;
+static u8 roomOld[128][128];        /* the room being left */
+static int roomLeaving;
 static void pieces_build(void) {
 	static int qx[128 * 128], qy[128 * 128];
 	memset(piece, 0, sizeof piece);
@@ -622,6 +647,20 @@ static void pieces_build(void) {
 			}
 			pieceSize[id] = n;
 		}
+}
+/* an edge chunk with nothing in it (no metatile on any layer that moves with the level): not part of the room */
+static int chunk_blank(int cx, int cy) {
+	int any = 0;
+	for (int b = 1; b < 4; b++) {
+		const struct Layer *L = &layers[b];
+		if (!L->on || L->backdrop) continue;
+		any = 1;
+		for (int y = 8; y < 160; y += 16) for (int x = 8; x < 240; x += 16) {
+			u16 e; int ty;
+			if (native_entry(L, cx * 240 - areaPxL + x, cy * 160 - areaPxT + y, &e, &ty) && e) return 0;
+		}
+	}
+	return any;
 }
 /* add the room the camera is in at chunk (sx, sy): its piece and the big pieces next to it */
 static void room_add(int sx, int sy) {
@@ -660,7 +699,7 @@ static void room_add(int sx, int sy) {
 				if (nx < 0 || ny < 0 || nx >= 128 || ny >= 128 || room[ny][nx]) continue;
 				u8 a = CHUNK_AREA[ny * 128 + nx];
 				if (a > 0xEF || (a & 15) != areaCur || chunk_level(nx, ny, areaCur) != 15) continue;
-				room[ny][nx] = 2;
+				if (!chunk_blank(nx, ny)) room[ny][nx] = 2;
 			}
 		}
 }
@@ -674,41 +713,37 @@ static int room_update(void) {
 	lastF = frameCount; lastGX = gbaGX; lastGY = gbaGY;
 	int changed = 0;
 	if (key != roomKey) { pieces_build(); memset(room, 0, sizeof room); roomX1 = roomY1 = -1; }
-	if (key != roomKey || cx < 0 || cy < 0 || cx >= 128 || cy >= 128 || room[cy][cx] != 1) {
-		/* a cut: a new room; walking: the room grows */
-		if (cut) { memset(room, 0, sizeof room); roomX1 = roomY1 = -1; }
+	if (cut) roomLeaving = 0;
+	#define PIECE(x, y) ((x) >= 0 && (y) >= 0 && (x) < 128 && (y) < 128 ? piece[y][x] : 0)
+	int in = cx >= 0 && cy >= 0 && cx < 128 && cy < 128 && room[cy][cx] == 1;
+	if (key != roomKey || (!in && (PIECE(cx, cy) || roomX1 < 0))) {
 		/* from the camera's chunk, else a chunk under the GBA screen */
 		int pts[5][2] = { { cx, cy }, { floordiv(gbaGX, 240), floordiv(gbaGY, 160) }, { floordiv(gbaGX + 239, 240), floordiv(gbaGY, 160) },
 		                  { floordiv(gbaGX, 240), floordiv(gbaGY + 159, 160) }, { floordiv(gbaGX + 239, 240), floordiv(gbaGY + 159, 160) } };
-		for (int i = 0; i < 5; i++)
-			if (pts[i][0] >= 0 && pts[i][1] >= 0 && pts[i][0] < 128 && pts[i][1] < 128 && piece[pts[i][1]][pts[i][0]]) { room_add(pts[i][0], pts[i][1]); break; }
+		int k = 0;
+		while (k < 5 && !PIECE(pts[k][0], pts[k][1])) k++;
 		if (key != roomKey && cacheArea != areaCur) { nCache = 0; cacheArea = areaCur; }
+		if (k < 5) {
+			roomLeaving = !cut && roomX1 >= 0;
+			if (roomLeaving) memcpy(roomOld, room, sizeof room);
+			memset(room, 0, sizeof room); roomX1 = roomY1 = -1;
+			room_add(pts[k][0], pts[k][1]);
+			changed = 1;
+			fprintf(stderr, "room: frame %ld area %d %s camera chunk %d,%d box %d..%d x %d..%d\n", frameCount, areaCur, cut ? "cut" : "door", cx, cy, roomX0, roomX1, roomY0, roomY1);
+		}
 		roomKey = key;
-		changed = 1;
-		fprintf(stderr, "room: frame %ld area %d %s camera chunk %d,%d box %d..%d x %d..%d\n", frameCount, areaCur, cut ? "cut" : "grows", cx, cy, roomX0, roomX1, roomY0, roomY1);
 	}
 	if (roomX1 < 0) { extL = gbaGX; extT = gbaGY; extR = gbaGX + SCREEN_W; extB = gbaGY + SCREEN_H; return changed; }
 	extL = roomX0 * 240; extT = roomY0 * 160; extR = (roomX1 + 1) * 240; extB = (roomY1 + 1) * 160;
-	/* active camera limits (modes 4/5: the screen kept inside them) */
-	u8 mode = GCAMERA[0x18];
-	if (mode == 4 || mode == 5) {
-		s32 l = *(const s32 *)(GCAMERA + 0x5C) >> 8, r = *(const s32 *)(GCAMERA + 0x60) >> 8;
-		s32 t = *(const s32 *)(GCAMERA + 0x64) >> 8, b = *(const s32 *)(GCAMERA + 0x68) >> 8;
-		if (r - l >= SCREEN_W && b - t >= SCREEN_H) {
-			if (l > extL) extL = l; if (r < extR) extR = r;
-			if (t > extT) extT = t; if (b < extB) extB = b;
-		}
-	}
-	/* (the GBA screen is always inside: shakes and edges) */
-	if (extL > gbaGX) extL = gbaGX; if (extR < gbaGX + SCREEN_W) extR = gbaGX + SCREEN_W;
-	if (extT > gbaGY) extT = gbaGY; if (extB < gbaGY + SCREEN_H) extB = gbaGY + SCREEN_H;
+	/* (camera limits, modes 4/5, hold the GBA screen in a part of the room: the view does not follow them) */
 	return changed;
 }
 
 static inline int in_extent(s32 gx, s32 gy) {
-	if (gx < extL || gx >= extR || gy < extT || gy >= extB) return 0;
+	if (gx < 0 || gy < 0) return 0;
 	int cx = gx / 240, cy = gy / 160;
-	return cx >= 0 && cy >= 0 && cx < 128 && cy < 128 && room[cy][cx];
+	if (cx >= 128 || cy >= 128) return 0;
+	return room[cy][cx] || (roomLeaving && roomOld[cy][cx]);
 }
 
 /* the stage layers a chunk's layer map cell has handlers for (bit k: layer k),
@@ -730,7 +765,14 @@ static int chunk_layers(int gx, int gy, int area) {
 	}
 	return m;
 }
-static u8 chunkLayers[128][128];
+/* a chunk's layer map cell without its level: a handler number per layer */
+static int chunk_cell(int gx, int gy, int area) {
+	const u8 *d = area_desc(area);
+	s32 left = *(s32 *)(d + 0x6C), top = *(s32 *)(d + 0x70);
+	const u8 *map = (const u8 *)(uintptr_t)*(u32 *)(d + 0x7C);
+	if (!map || chunk_sets(gx, gy, area) < 0) return 0;
+	return ((const u16 *)(map + 8))[((gy - top) << *(const u16 *)map) + gx - left] & 0xFFF;
+}
 
 /* ------------------------------------------------------------ labels
  *
@@ -745,7 +787,7 @@ static u8 chunkLayers[128][128];
  * holds or the game has on. Written to MMZ_LABELS_TSV (names/ids only).
  */
 #define PROGRESS ((const u8 *)0x02022AD0)
-struct Label { u8 layers; short pair; u8 how; };   /* how: 0 own, 1 neighbour, 2 empty */
+struct Label { u8 layers; short pair; u8 how; u16 cell; };   /* how: 0 own, 1 neighbour, 2 empty */
 static struct Label labels[128][128];
 static u32 labelKey = ~0u;
 static int chunk_in_area(int cx, int cy) { u8 a = CHUNK_AREA[cy * 128 + cx]; return a <= 0xEF && (a & 15) == areaCur && chunk_sets(cx, cy, areaCur) >= 0; }
@@ -770,6 +812,7 @@ static void labels_build(void) {
 			L->pair = inArea ? chunk_pair(cx, cy, areaCur) : -1;
 			if (L->layers == 7 && !inArea) L->layers = 0;
 			L->how = 0;
+			L->cell = inArea ? chunk_cell(cx, cy, areaCur) : 0;
 		}
 	static struct Label tmp[128][128];
 	memcpy(tmp, labels, sizeof tmp);
@@ -791,7 +834,7 @@ static void labels_build(void) {
 					if (nx < 0 || ny < 0 || nx >= 128 || ny >= 128) continue;
 					const struct Label *n = &tmp[ny][nx];
 					if (n->layers && n->pair >= 0 && chunk_level(nx, ny, areaCur) != 15) {
-						L->layers = n->layers;
+						L->layers = n->layers; L->cell = n->cell;
 						if (L->pair < 0) L->pair = n->pair;
 						L->how = 1; got = 1;
 					}
@@ -819,18 +862,155 @@ static void labels_build(void) {
 		}
 	}
 }
-static int label_layers(int cx, int cy) {
-	if (cx < 0 || cy < 0 || cx >= 128 || cy >= 128) return 0;
-	return labels[cy][cx].layers;
+
+/* ------------------------------------------------------- chunk looks
+ *
+ * How a chunk is drawn: its layers as its own handlers set them up (scroll,
+ * priority, blending), its graphics set pair and its colours with its palette
+ * animations. The GBA only has the look of the chunk under the screen's
+ * top-left; the view draws each chunk with its own, so nothing changes when
+ * the GBA screen gets there. Where a chunk's handler is the one running, the
+ * layer is the game's (its effects, its position); elsewhere it is worked out
+ * from layerfx.h. One look per different cell + pair, made every frame.
+ */
+struct Look {
+	int key, src;              /* src: 0 the loaded pair (video memory), 1 + n cache n */
+	struct Layer lay[4];       /* by BG */
+	u8 fxOn[4];                /* its handler runs: the line effects are its */
+	int blend, top128;         /* its own blending: bldcnt, bldalpha (top128: in the chunk's top 128 lines only) */
+	u16 bldcnt, bldalpha;
+	u16 noBlend;               /* BG bits the running handler blends but this chunk's does not */
+	u16 colr[256];
+};
+#define MAX_LOOKS 48
+static struct Look looks[MAX_LOOKS], gbaLook;
+static int nLooks;
+static signed char chunkLook[128][128];   /* the look, or -1: not drawn */
+int view_inner_gba = 0;   /* (testing) MMZ_INNER=gba: the GBA screen's part as the GBA shows it, not each chunk's own look */
+
+#define PAL_ANIMS 0x02004DA0u    /* the running palette animations (struct PalAnims) */
+#define PAL_ANIM_TABLE 0x087F0000u
+#define PAL_BRIGHT ((const u8 *)0x03001BA0)   /* gPaletteBuffer.brightness: 32 is normal */
+
+/* a colour of the palette buffer as UploadPalettes shows it (fades) */
+static u16 bright(u16 c) {
+	const u8 *b = PAL_BRIGHT;
+	if (b[0] == 32 && b[1] == 32) return c;
+	int v[3] = { c & 31, c >> 5 & 31, c >> 10 & 31 };
+	for (int i = 0; i < 3; i++) {
+		int l = b[0] == b[1] ? b[0] : b[i];
+		v[i] = l <= 32 ? v[i] * l >> 5 : (v[i] * (64 - l) >> 5) + l - 33;
+		if (v[i] > 31) v[i] = 31;
+	}
+	return v[0] | v[1] << 5 | v[2] << 10;
 }
-
-
-/* per chunk this frame: -1 not drawn, 0 live video memory (the loaded pair), 1 + n cache n */
-static signed char chunkSrc[128][128];
-static signed char chunkRom[128][128];   /* 1 + cache n: the chunk's pair decoded from the ROM, or -1 */
-int view_labels = 1;   /* draw each chunk's labelled background (MMZ_LABELS=0: the old live-VRAM rule) */
-static void cache_tiles_update(int c);
-static void chunk_sources(s32 vl, s32 vt, int w, int h) {
+/* palette animation id now: the game's frame of it if it runs, else the one
+   it would be on had it always run */
+static int pal_anim_frame(int id, int *running) {
+	const u8 *pa = (const u8 *)(uintptr_t)PAL_ANIMS;
+	u32 e = PAL_ANIM_TABLE + id * 8, data = e + *(const s32 *)(uintptr_t)e, fr = e + 12 + *(const s32 *)(uintptr_t)(e + 4);
+	const u8 *f = (const u8 *)(uintptr_t)fr;
+	int slot = pa[4 + 16 * 16 + id] & 15;
+	*running = 0;
+	if ((*(const u16 *)pa >> slot & 1) && *(const u32 *)(pa + 4 + slot * 16) == data) {
+		*running = 1;
+		return f[*(const s8 *)(pa + 4 + slot * 16 + 13) * 4];
+	}
+	int total = 0, loop = 0, n = 0, end = -1;
+	for (; n < 128; n++) {
+		int d = (s8)f[n * 4 + 1];
+		if (d < 0) { end = d; loop = d == -2 ? f[n * 4] : n - 1; break; }
+		total += d;
+	}
+	if (n < 1) return 0;
+	if (end == -1 || total <= 0) return f[(n - 1) * 4];
+	int pre = 0;
+	for (int i = 0; i < loop && i < n; i++) pre += (s8)f[i * 4 + 1];
+	int t = (int)(frameCount % 100000), len = total - pre;
+	if (t >= pre && len > 0) t = pre + (t - pre) % len;
+	for (int i = 0; i < n; i++) { t -= (s8)f[i * 4 + 1]; if (t < 0) return f[i * 4]; }
+	return f[(n - 1) * 4];
+}
+static void look_pal(struct Look *k, u32 handler, s32 areaX) {
+	handler &= ~1u;
+	for (unsigned i = 0; i < sizeof kLayerPal / sizeof *kLayerPal; i++) {
+		const struct LayerPal *p = &kLayerPal[i];
+		if (p->addr != handler) continue;
+		if (p->fm && ((PROGRESS[p->fb] & p->fm) == p->fm) == p->inv) continue;
+		for (int j = 0; j < p->n; j++) {
+			int id = p->ids[j], run;
+			if (p->per) { int st = (areaX - p->x0) / p->per; id += st < 0 ? 0 : st > 7 ? 7 : st; }
+			int fr = pal_anim_frame(id, &run);
+			if (run && k->src == 0) continue;   /* (it is in palette memory) */
+			u32 e = PAL_ANIM_TABLE + id * 8;
+			const u8 *d = (const u8 *)(uintptr_t)(e + *(const s32 *)(uintptr_t)e);
+			int first = d[1], n = d[2] - first + 1, to = p->bank ? p->bank * 16 + (first & 15) : first;
+			const u16 *c = (const u16 *)(d + 4) + fr * n;
+			for (int m = 0; m < n; m++) if (to + m < 256) k->colr[to + m] = bright(c[m]);
+		}
+	}
+}
+/* layer k of a chunk as handler pair h (update, draw) sets it up */
+static void look_layer(struct Look *K, int k, const u32 *h, s32 areaX, s32 areaY, s32 dx, s32 dy) {
+	const u8 *s = (const u8 *)(uintptr_t)(STAGE_LAYERS + k * 0x70), *d = area_desc(areaCur);
+	int bg = (*(u32 *)(s + 0x54) >> 4) & 0xF;
+	if (bg < 1 || bg > 3 || s[0x0D] != areaCur) return;
+	if ((!h[0] && !h[1]) || !handler_native(h[1], h[0])) return;
+	const struct LayerFx *u = layer_fx(kUpdateFx, sizeof kUpdateFx / sizeof *kUpdateFx, h[0]);
+	const struct LayerFx *w = layer_fx(kDrawFx, sizeof kDrawFx / sizeof *kDrawFx, h[1]);
+	if (u && (u->flags & LF_FLAGOFF) && !(PROGRESS[u->fb] & u->fm)) return;
+	const struct LayerFx *bl = u && u->flags & LF_BLEND ? u : w && w->flags & LF_BLEND ? w : NULL;
+	if (bl) K->top128 = (bl->flags & LF_TOP128) != 0;
+	if (*(u32 *)s == h[0] && *(u32 *)(s + 4) == h[1] && layers[bg].on) {   /* running */
+		K->lay[bg] = layers[bg];
+		K->fxOn[bg] = 1;
+		if (bl) { K->blend = 1; K->bldcnt = R16(80, 0x50); K->bldalpha = R16(80, 0x52); }
+		return;
+	}
+	u32 td = *(u32 *)(s + 0x20), ch = *(u32 *)(s + 0x24), mp = *(u32 *)(s + 0x28);
+	if (!rom_ptr(td) || !rom_ptr(ch) || !rom_ptr(mp)) return;
+	struct Layer L = { 0 };
+	L.idx = k; L.bg = bg;
+	L.prio = u && u->prio >= 0 ? u->prio : *(const u32 *)(d + 0x24 + k * 4) & 3;
+	s32 sx = *(const s32 *)(d + 0x3C + k * 8), sy = *(const s32 *)(d + 0x40 + k * 8);
+	s32 ofx = *(const s32 *)(d + 0x54 + k * 8), ofy = *(const s32 *)(d + 0x58 + k * 8);
+	s32 px = areaX, py = areaY;
+	if (u) {
+		if (u->flags & LF_SCALE) { sx = u->sx; sy = u->sy; ofx = u->ox; ofy = u->oy; }
+		if (u->flags & LF_SCALEX) sx = u->sx;
+		if (u->flags & LF_OX) ofx = u->ox;
+		if (u->flags & LF_OY) ofy = u->oy;
+		if (u->flags & LF_POSADD) { px += u->px; py += u->py; }
+		if (u->flags & LF_POSFIX) { px = u->px; py = u->py; }
+	}
+	L.x = (px * sx >> 8) + ofx; L.y = (py * sy >> 8) + ofy;
+	if (u && u->flags & LF_POSFIX) sx = sy = 0;
+	L.scx = sx; L.scy = sy;
+	L.backdrop = sx != 0x100 || sy != 0x100;
+	L.tiles = (const u16 *)(uintptr_t)td; L.chunks = (const u16 *)(uintptr_t)ch; L.map = (const u8 *)(uintptr_t)mp;
+	L.stride = L.map[0]; L.null = L.map[1]; L.w = L.backdrop ? L.map[2] : L.map[0]; L.h = L.map[3];
+	if (!L.w || !L.h || L.w > L.stride) return;
+	L.live = k == 0 && !L.backdrop;
+	L.mtCols = MT_STRIDE; L.mtRows = areaH * 10;
+	if (L.live && (L.mtCols <= 0 || L.mtCols > 64 * 15 || (long)L.mtCols * L.mtRows > 0x10000)) return;
+	if (L.backdrop && !backdrop_painting(&L)) return;
+	L.charBase = 0x4000;   /* (every handler's BGCNT has it) */
+	L.pdx = (dx * (sx - 0x100)) >> 8;
+	L.pdy = (dy * (sy - 0x100)) >> 8;
+	L.on = 1;
+	K->lay[bg] = L;
+	if (bl) {
+		K->blend = 1; K->bldcnt = bl->bldcnt; K->bldalpha = bl->bldalpha;
+		if ((bl->flags & LF_FADE) && (PROGRESS[bl->fb] & bl->fm)) K->bldalpha = 0x1000;
+	}
+}
+static const u32 *cell_handler(int cell, int k) {
+	const u8 *hs = (const u8 *)(uintptr_t)*(u32 *)(area_desc(areaCur) + 0x78);
+	static const u32 none[3];
+	return rom_ptr((u32)(uintptr_t)hs) ? (const u32 *)(hs + 12 * ((cell >> ((2 - k) * 4)) & 15)) : none;
+}
+/* each visible chunk's look; (dx, dy): the view's centre off the GBA screen's */
+static void chunk_looks(s32 vl, s32 vt, int w, int h, s32 dx, s32 dy) {
 	/* the loaded pair (0x02005430) names the new sets the frame the game
 	   loads them, after this frame's GBA picture was drawn: video memory is
 	   half old, half new. That frame is drawn from a copy of the frame
@@ -838,41 +1018,65 @@ static void chunk_sources(s32 vl, s32 vt, int w, int h) {
 	   frame of the whole view shows the wrong tiles: m1's corridor) */
 	static u8 snapV[0x10000], snapP[0x200];
 	static u32 lastSets = ~0u;
+	{ static int init; if (!init) { init = 1; const char *e = getenv("MMZ_INNER"); if (e) view_inner_gba = !strcmp(e, "gba"); } }
 	u32 sets = (u32)GFX_SET_A << 16 | GFX_SET_B;
 	int loading = lastSets != ~0u && sets != lastSets;
 	u16 setA = loading ? lastSets >> 16 : GFX_SET_A, setB = loading ? lastSets & 0xFFFF : GFX_SET_B;
 	bgv = loading ? snapV : (const u8 *)0x06000000;
 	bgp = loading ? snapP : (const u8 *)0x05000000;
 	if (!loading) { memcpy(snapV, vram, sizeof snapV); memcpy(snapP, pal, sizeof snapP); }
-	/* the loaded pair's colours as the game shows them (after 30 steady frames:
-	   not a set change's first frames), for its chunks outside the GBA screen
-	   once it is no longer loaded */
-	static int steady;
-	steady = sets == lastSets ? steady + 1 : 0;
-	if (steady >= 30 && (setA >> 8) == areaCur && (setB >> 8) == areaCur && (setA & 0xFF) < 14 && (setB & 0xFF) < 14) {
-		int c = cache_get(areaCur, setA & 0xFF, setB & 0xFF);
-		if (c >= 0) { for (int i = 0; i < 256; i++) gcache[c].seenP[i] = BGPAL16(i); gcache[c].seen = 1; }
-	}
 	lastSets = sets;
-	{ static int init; if (!init) { init = 1; const char *e = getenv("MMZ_LABELS"); if (e) view_labels = atoi(e); } }
-	if (view_labels) labels_build();
+	labels_build();
+	nLooks = 0;
+	s32 ax = gbaGX - areaPxL, ay = gbaGY - areaPxT;
+	memset(&gbaLook, 0, sizeof gbaLook);
+	memcpy(gbaLook.lay, layers, sizeof layers);
+	for (int b = 0; b < 4; b++) gbaLook.fxOn[b] = 1;
+	for (int i = 0; i < 256; i++) gbaLook.colr[i] = BGPAL16(i) & 0x7FFF;
+	u16 runBlend = 0;   /* the BGs the running handlers blend */
+	for (int k = 0; k < 3; k++) {
+		const u8 *s = (const u8 *)(uintptr_t)(STAGE_LAYERS + k * 0x70);
+		const struct LayerFx *u = layer_fx(kUpdateFx, sizeof kUpdateFx / sizeof *kUpdateFx, *(u32 *)s);
+		const struct LayerFx *d = layer_fx(kDrawFx, sizeof kDrawFx / sizeof *kDrawFx, *(u32 *)(s + 4));
+		if ((u && u->flags & LF_BLEND) || (d && d->flags & LF_BLEND)) runBlend |= *(u32 *)(s + 0x54) & 0xE;
+	}
 	for (int cy = floordiv(vt, 160); cy <= floordiv(vt + h - 1, 160); cy++)
 		for (int cx = floordiv(vl, 240); cx <= floordiv(vl + w - 1, 240); cx++) {
 			if (cx < 0 || cy < 0 || cx >= 128 || cy >= 128) continue;
-			int src = -1;
-			if (room[cy][cx]) {
-				int p = chunk_pair(cx, cy, areaCur);
-				if (p >= 0) {
-					if (setA == (areaCur << 8 | p >> 4) && setB == (areaCur << 8 | (p & 15))) src = 0;
-					else { int c = cache_get(areaCur, p >> 4, p & 15); src = c >= 0 ? 1 + c : -1; }
+			chunkLook[cy][cx] = -1;
+			if (!room[cy][cx] && !(roomLeaving && roomOld[cy][cx])) continue;
+			const struct Label *l = &labels[cy][cx];
+			if (l->pair < 0 || l->how == 2) continue;
+			int key = l->cell << 8 | l->pair, n = 0;
+			while (n < nLooks && looks[n].key != key) n++;
+			if (n == nLooks) {
+				if (nLooks == MAX_LOOKS) continue;
+				struct Look *K = &looks[n];
+				memset(K, 0, sizeof *K);
+				K->key = key;
+				if (setA == (areaCur << 8 | l->pair >> 4) && setB == (areaCur << 8 | (l->pair & 15))) {
+					K->src = 0;
+					for (int i = 0; i < 256; i++) K->colr[i] = BGPAL16(i) & 0x7FFF;
+				} else {
+					int c = cache_get(areaCur, l->pair >> 4, l->pair & 15);
+					if (c < 0) continue;
+					K->src = 1 + c;
+					for (int i = 0; i < 256; i++) K->colr[i] = gcache[c].palOwn[i] ? bright(gcache[c].tp[i]) : BGPAL16(i) & 0x7FFF;
 				}
+				for (int k = 0; k < 3; k++) {
+					const u32 *hd = cell_handler(l->cell, k);
+					look_layer(K, k, hd, ax, ay, dx, dy);
+					look_pal(K, hd[0], ax); look_pal(K, hd[1], ax);
+				}
+				if (!K->blend) K->noBlend = runBlend;
+				nLooks++;
 			}
-			chunkSrc[cy][cx] = src;
-			{ int p = room[cy][cx] && view_labels ? labels[cy][cx].pair : -1; int c = p >= 0 ? cache_get(areaCur, p >> 4, p & 15) : -1; chunkRom[cy][cx] = c >= 0 ? 1 + c : -1; }
-			chunkLayers[cy][cx] = src >= 0 ? chunk_layers(cx, cy, areaCur) : 0;
-			if (src > 0) cache_tiles_update(src - 1);
-			if (chunkRom[cy][cx] > 0) cache_tiles_update(chunkRom[cy][cx] - 1);
+			chunkLook[cy][cx] = n;
 		}
+}
+static inline const struct Look *look_at(int cx, int cy) {
+	int n = cx >= 0 && cy >= 0 && cx < 128 && cy < 128 ? chunkLook[cy][cx] : -1;
+	return n < 0 ? NULL : &looks[n];
 }
 /* -------------------------------------------------------------------- HUD
  *
@@ -945,19 +1149,20 @@ static void draw_hud(int w, int h, int ox, int oy) {
 		if (dispcnt & (0x2000 << k)) {
 			u16 wh = R16(80, 0x40 + k * 2), wv = R16(80, 0x44 + k * 2);
 			boxL[nb] = wh >> 8; boxR[nb] = wh & 0xFF; boxT[nb] = wv >> 8; boxB[nb] = wv & 0xFF;
-			/* a text box: wide, but not most of the screen (the game also
-			   puts windows around the HP bar and over the whole field) */
+			/* a text box (narrow while it opens and closes), not most of the
+			   screen (the game also puts windows over the whole field) */
 			int bw = boxR[nb] - boxL[nb], bh = boxB[nb] - boxT[nb];
-			if (bw >= SCREEN_W / 2 && bh > 0 && bw * bh < SCREEN_W * SCREEN_H * 3 / 4) nb++;
+			if (bw > 0 && bh > 0 && bw * bh < SCREEN_W * SCREEN_H * 3 / 4) nb++;
 		}
 	int dx[64], dy[64];
 	for (int id = 1; id <= n; id++) {
 		int sx = 0, sy = 0, held = 0;
 		for (int k = 0; k < nb; k++)
 			if (bl[id] < boxR[k] && br[id] > boxL[k] && bt[id] < boxB[k] && bb[id] > boxT[k]) held = 1;
-		/* narrow elements (the life gauge and its icons) always go to the
-		   edges: windows some stages use for effects would hold them */
-		if (br[id] - bl[id] < 24) held = 0;
+		/* narrow elements in the upper part (the life gauge and its icons)
+		   always go to the edges: windows some stages use for effects would
+		   hold them (lower down it is a text box opening) */
+		if (br[id] - bl[id] < 24 && (bt[id] + bb[id]) / 2 < 110) held = 0;
 		if (view_hud_edges && !held) {
 			/* by the element's centre (the life gauge is tall) */
 			int mx = (bl[id] + br[id]) / 2, my = (bt[id] + bb[id]) / 2;
@@ -1028,86 +1233,50 @@ static inline u16 tile_pixel(u16 e, u32 charBase, int fx, int fy) {
 	return idx ? BGPAL16((e >> 12) * 16 + idx) & 0x7FFF : TRANSPARENT;
 }
 
-/* cache c's own tiles in char block cb are what video memory holds now */
-static int cache_tiles_live(int c, u32 charBase) {
-	return gcache[c].tilesLive[(charBase >> 14) & 3];
-}
-/* (worked out once a frame, before the rows are drawn: they run on threads) */
-static void cache_tiles_update(int c) {
-	struct GfxCache *g = &gcache[c];
-	if (g->tilesFrame != (int)frameCount) {
-		g->tilesFrame = (int)frameCount;
-		for (int b = 0; b < 4; b++) {
-			int same = 1;
-			for (u32 a = b * 0x4000; a < (u32)(b + 1) * 0x4000 && same; a++)
-				if (g->own[a] && g->tv[a] != bgv[a]) same = 0;
-			g->tilesLive[b] = same;
-		}
-	}
-}
-
-/* a pixel with a chunk's own graphics: src 0 live, 1 + n cache n */
-static inline u16 nat_pixel(int src, u16 e, u32 charBase, int fx, int fy) {
-	if (src <= 0) return tile_pixel(e, charBase, fx, fy);
-	const struct GfxCache *c = &gcache[src - 1];
+/* a pixel in a look's graphics */
+static inline u16 look_pixel(const struct Look *K, u16 e, u32 charBase, int fx, int fy) {
 	if (e & 0x400) fx = 7 - fx;
 	if (e & 0x800) fy = 7 - fy;
 	u32 a = charBase + (e & 0x3FF) * 32 + fy * 4 + (fx >> 1);
 	if (a >= 0x10000) return TRANSPARENT;
-	u8 idx = ((c->own[a] ? c->tv[a] : bgv[a]) >> ((fx & 1) * 4)) & 15;
-	if (!idx) return TRANSPARENT;
-	int pi = (e >> 12) * 16 + idx;
-	return (c->palOwn[pi] ? (c->seen ? c->seenP[pi] : c->tp[pi]) : BGPAL16(pi)) & 0x7FFF;
+	const struct GfxCache *c = K->src > 0 ? &gcache[K->src - 1] : NULL;
+	u8 idx = ((c && c->own[a] ? c->tv[a] : bgv[a]) >> ((fx & 1) * 4)) & 15;
+	return idx ? K->colr[(e >> 12) * 16 + idx] & 0x7FFF : TRANSPARENT;
 }
 
-/* a stage layer's view row: each pixel where the game's scroll rule puts it,
-   with the graphics of the chunk at the pixel's place in the world (layer
-   0's position: the sets the game loads with its camera there) */
-static void draw_native_row(const struct Layer *L, int vy, int ox, int oy, u16 *out, int w) {
+/* the look of a view pixel: the GBA's on the GBA screen, the chunk's elsewhere */
+static inline const struct Look *view_look(int cx, int cy, int onGba) {
+	const struct Look *K = look_at(cx, cy);
+	return onGba && view_inner_gba && K ? &gbaLook : K;
+}
+
+/* a stage layer's view row: each pixel where its chunk's look puts it */
+static void draw_native_row(int bg, int vy, int ox, int oy, u16 *out, int w) {
 	int l = vy - oy;
-	s32 ly = L->y + l, lx0 = L->x - ox;
-	if (fx[L->bg].kind) {
-		int hh, vv;
-		fx_regs(&fx[L->bg], l, &hh, &vv);
-		ly = L->y + wrap_delta(vv & 0x1FF, L->y) + l;
-		lx0 = L->x + wrap_delta(hh & 0x1FF, L->x) - ox;
-	}
-	if (L->backdrop) { lx0 += L->pdx; ly += L->pdy; }
-	s32 gy = gbaGY + l;
-	int cy = floordiv(gy, 160);
+	int hh = 0, vv = 0;
+	if (fx[bg].kind) fx_regs(&fx[bg], l, &hh, &vv);
+	int cy = floordiv(gbaGY + l, 160);
 	int inGbaRow = l >= 0 && l < SCREEN_H;
 	for (int vx = 0; vx < w;) {
 		s32 gx = gbaGX + (vx - ox);
 		int cx = floordiv(gx, 240);
-		/* a run: same 8-pixel tile column of the layer and the same chunk */
-		s32 lx = lx0 + vx;
-		int run = 8 - (lx & 7);
-		int toChunk = (cx + 1) * 240 - gx;
-		if (run > toChunk) run = toChunk;
-		if (inGbaRow && vx < ox && vx + run > ox) run = ox - vx;
-		if (inGbaRow && vx < ox + SCREEN_W && vx + run > ox + SCREEN_W) run = ox + SCREEN_W - vx;
-		int src = cx >= 0 && cy >= 0 && cx < 128 && cy < 128 ? chunkSrc[cy][cx] : -1;
-		/* on the GBA screen: the loaded sets, as the game shows it, and the
-		   layer as the GBA has it; a layer off on the GBA screen only where the
-		   chunk's handlers have it (a handler is picked by the screen's top-left,
-		   so a layer that is on is not cut at chunks whose own handler differs) */
-		int onGba = inGbaRow && vx >= ox && vx < ox + SCREEN_W;
-		if (onGba && src > 0) src = 0;
-		/* labels: outside the GBA screen, the chunk's labelled background from
-		   the ROM-decoded pair, whatever video memory holds */
-		if (view_labels && !onGba && src >= 0 && chunkRom[cy][cx] > 0) src = chunkRom[cy][cx];
-		if (src >= 0 && !onGba && view_labels && !(label_layers(cx, cy) >> L->idx & 1)) src = -1;
-		/* a backdrop the GBA has on: one painting, in the colours the game shows
-		   now (it animates them), wherever the chunk's tiles are what is loaded */
-		if (src > 0 && L->backdrop && L->gbaOn && cache_tiles_live(src - 1, L->charBase)) src = 0;
-		else if (src >= 0 && !L->gbaOn && (onGba || !(chunkLayers[cy][cx] >> L->idx & 1))) src = -1;
-		u16 e; int ty;
-		if (src < 0 || !native_entry(L, lx, ly, &e, &ty)) {
-			for (int k = 0; k < run && vx < w; k++) out[vx++] = TRANSPARENT;
-			continue;
+		int end = vx + (cx + 1) * 240 - gx;   /* the chunk's end, cut at the GBA screen's edges */
+		if (inGbaRow && vx < ox && end > ox) end = ox;
+		if (inGbaRow && vx < ox + SCREEN_W && end > ox + SCREEN_W) end = ox + SCREEN_W;
+		if (end > w) end = w;
+		const struct Look *K = view_look(cx, cy, inGbaRow && vx >= ox && vx < ox + SCREEN_W);
+		const struct Layer *L = K ? &K->lay[bg] : NULL;
+		if (!L || !L->on) { while (vx < end) out[vx++] = TRANSPARENT; continue; }
+		s32 lx0 = L->x - ox + L->pdx, ly = L->y + l + L->pdy;
+		if (fx[bg].kind && K->fxOn[bg]) { ly += wrap_delta(vv & 0x1FF, L->y); lx0 += wrap_delta(hh & 0x1FF, L->x); }
+		while (vx < end) {
+			s32 lx = lx0 + vx;
+			int run = 8 - (lx & 7), fxp = lx & 7;
+			if (run > end - vx) run = end - vx;
+			u16 e; int ty;
+			if (!native_entry(L, lx, ly, &e, &ty)) { for (int k = 0; k < run; k++) out[vx++] = TRANSPARENT; continue; }
+			for (int k = 0; k < run; k++) out[vx++] = look_pixel(K, e, L->charBase, fxp++, ty);
 		}
-		int fxp = lx & 7;
-		for (int k = 0; k < run && vx < w; k++) out[vx++] = nat_pixel(src, e, L->charBase, fxp++, ty);
 	}
 }
 /* a text BG's row from video memory (backgrounds behind the stage): its
@@ -1353,9 +1522,10 @@ static void render_row(int vy) {
 	if (dispcnt & 0x80) { for (int x = 0; x < w; x++) { dst[x] = 0xFFFFFF; lay[x] = 0x55; } return; }
 	int bgOn[4];
 	for (int bg = 0; bg < 4; bg++) {
-		bgOn[bg] = ((dispcnt & (0x100 << bg)) || layers[bg].on) && (debug.layerMask & (1 << bg));
+		int on = dispcnt & (0x100 << bg), native = bg && stageBg[bg] && !(on && L_nonnative >> bg & 1);
+		bgOn[bg] = (on || native) && (debug.layerMask & (1 << bg));
 		if (!bgOn[bg]) continue;
-		if (layers[bg].on) draw_native_row(&layers[bg], vy, ox, oy, bgRow[bg], w);
+		if (native) draw_native_row(bg, vy, ox, oy, bgRow[bg], w);
 		else if (bg == 0) memcpy(bgRow[0], hudBuf + (size_t)vy * w, w * 2);
 		else draw_vram_row(bg, line, vy, oy, ox, bgRow[bg], w);
 	}
@@ -1369,17 +1539,36 @@ static void render_row(int vy) {
 	if (eva > 16) eva = 16;
 	if (evb > 16) evb = 16;
 	if (evy > 16) evy = 16;
-	int bgPrio[4];
-	for (int bg = 0; bg < 4; bg++) bgPrio[bg] = layers[bg].on && !(dispcnt & (0x100 << bg)) ? layers[bg].prio : R16(line, 0x08 + bg * 2) & 3;   /* (a BG off in this line's picture: its latched BGCNT is stale) */
+	int gbaPrio[4], bgPrio[4];
+	for (int bg = 0; bg < 4; bg++) gbaPrio[bg] = bgPrio[bg] = R16(line, 0x08 + bg * 2) & 3;
+	int cyR = floordiv(gbaGY + (vy - oy), 160), segEnd = 0, forceBlend = 0;
+	const u16 bldcnt0 = bldcnt; const int eva0 = eva, evb0 = evb, effect0 = effect;
 	u16 backdrop = PAL16(0) & 0x7FFF;
 	s32 gy = gbaGY + (vy - oy);
 	for (int x = 0; x < w; x++) {
 		int inGba = inRow && x >= ox && x < ox + SCREEN_W;
 		s32 gx = gbaGX + (x - ox);
+		if (x >= segEnd) {   /* another chunk, or an edge of the GBA screen: its look's priorities and blending */
+			int cx = floordiv(gx, 240);
+			segEnd = x + (cx + 1) * 240 - gx;
+			if (inRow && x < ox && segEnd > ox) segEnd = ox;
+			if (inRow && x < ox + SCREEN_W && segEnd > ox + SCREEN_W) segEnd = ox + SCREEN_W;
+			const struct Look *K = view_look(cx, cyR, inGba);
+			bldcnt = bldcnt0; eva = eva0; evb = evb0; effect = effect0; forceBlend = 0;
+			for (int bg = 1; bg < 4; bg++) bgPrio[bg] = K && K->lay[bg].on && K != &gbaLook ? K->lay[bg].prio : gbaPrio[bg];
+			if (K && K->blend && (effect0 < 2 || !evy)) {   /* (a fade of the whole picture goes first) */
+				bldcnt = K->bldcnt; eva = K->bldalpha & 31; evb = K->bldalpha >> 8 & 31;
+				if (eva > 16) eva = 16;
+				if (evb > 16) evb = 16;
+				effect = bldcnt >> 6 & 3; forceBlend = 0x20;
+				if (K->top128 && gbaGY + (vy - oy) - cyR * 160 >= 128) { effect = 0; forceBlend = 0; bldcnt = 0; }
+			} else if (K) bldcnt &= ~K->noBlend;
+		}
 		if (!in_extent(gx, gy)) {
 			/* outside the room: black; on the GBA screen (the next area's
 			   edge the game draws, a door's far side) the GBA picture */
 			if (inGba && !view_native_only && !hud_pixel(x - ox, vy - oy)) { dst[x] = ppu_frame[(vy - oy) * SCREEN_W + x - ox]; lay[x] = 0x66; }
+			else if (bgOn[0] && !(bgRow[0][x] & TRANSPARENT)) { dst[x] = to_rgb(bgRow[0][x]); lay[x] = 0x50; }   /* the HUD is at the view's edges, room or not */
 			else { dst[x] = 0; lay[x] = 0x77; }
 			continue;
 		}
@@ -1390,6 +1579,7 @@ static void render_row(int vy) {
 			else if ((dispcnt & 0x8000) && objWin[x]) ctl = (winout >> 8) & 0x3F;
 			else ctl = winout & 0x3F;
 		}
+		ctl |= forceBlend;
 		int layer[2] = { 5, 5 };
 		u16 color[2] = { backdrop, backdrop };
 		int n = 0;
@@ -1413,18 +1603,30 @@ static void render_row(int vy) {
 	}
 }
 
-/* ------------------------------------------------------------ fit
+/* ------------------------------------------------------------ zoom and place
  *
- * Square pixels; the view's height fits the room's height, its width
- * follows the window's shape; never above the size asked for. The target
- * changes only with the room, and the size eases only then.
+ * The zoom belongs to the place, not to the camera. All the big rooms of an
+ * area share one: the tallest view up to the size asked for that the area's
+ * rooms still fill (FIT_COVER of it on average, over everywhere the camera can
+ * be), so walking through a level never changes it. A small room (a boss's, a
+ * door's) is shown as big as the window lets it. So the framing changes when
+ * you go through a door and at no other time.
+ *
+ * The view is centred on the game's camera and stopped at the room's edges,
+ * like any 2D camera: it moves exactly as the game's camera does and stands
+ * still where the room ends. When the room, its limits or the zoom change
+ * without a cut, both go to their new values together in EASE frames.
  */
+#define FIT_COVER 0.75
+#define EASE 24
 int view_asked_w, view_asked_h;
-int view_fit_w, view_fit_h;   /* 0: no fit */
-int view_fit_gba;             /* a room no bigger than the GBA screen one way and two the other: the GBA picture */
+int view_fit_w, view_fit_h;   /* the zoom wanted here; 0: the size asked for */
+int view_fit_gba;             /* a room of one GBA screen: the GBA picture */
+static int fitNow, fitCut;    /* the view's height now; the next change is a cut */
+
 /* the left edge of a view w wide: the GBA screen centred, kept in [lo, hi) where that is wider */
-static s32 place_axis(s32 g, int screen, int w, s32 lo, s32 hi) {
-	s32 a = g - (w - screen) / 2;
+static float place_axis(float g, int screen, int w, float lo, float hi) {
+	float a = g - (w - screen) / 2.0f;
 	if (hi - lo >= w) { if (a < lo) a = lo; if (a > hi - w) a = hi - w; }
 	else a = lo + (hi - lo - w) / 2;
 	if (a > g) a = g;
@@ -1432,61 +1634,223 @@ static s32 place_axis(s32 g, int screen, int w, s32 lo, s32 hi) {
 	return a;
 }
 
-/* the view's size never changes in play: the size asked for, everywhere.
-   (fit_one_screen_rooms = 1: a room of one screen shows the GBA picture) */
-static void fit_target(void) {
-	view_fit_w = view_fit_h = view_fit_gba = 0;
-	if (roomX1 < 0) return;
-	if (settings.fitRooms && roomX0 == roomX1 && roomY0 == roomY1) view_fit_gba = 1;
-}
-
-void view_fit_apply(int *w, int *h) {
-	view_asked_w = *w; view_asked_h = *h;
-	{ static int lw, lh; if (*w != lw || *h != lh) { fprintf(stderr, "fit: frame %ld view size -> %dx%d\n", frameCount, *w, *h); lw = *w; lh = *h; } }
-}
-
-/* ------------------------------------------------------------ the view's place
- *
- * The view is centred on the game's camera and stopped at the room's box,
- * like any 2D camera at a level's edge: it moves exactly as the game's
- * camera does, and stands still where the box stops it. Only when the box
- * changes without a cut (the room grows as you walk into a door's room or a
- * shaft, camera limits change) does it ease to the new place (<= EASE_MAX
- * px/frame); a cut (the game's camera jumping > 24 px, an area change, the
- * view's size changing) moves it at once.
- */
-#define EASE_MAX 6
-static void view_offset(int w, int h, int *pox, int *poy) {
-	static float off[2], vel[2];
-	static long lastFrame = -10;
-	static int lastArea = -1, lastW, lastH, lastT[2];
-	static s32 lastG[2];
-	s32 g[2] = { gbaGX, gbaGY }, lo[2] = { extL, extT }, hi[2] = { extR, extB };
-	int n[2] = { w, h }, sc[2] = { SCREEN_W, SCREEN_H }, T[2];
-	for (int a = 0; a < 2; a++) T[a] = g[a] - place_axis(g[a], sc[a], n[a], lo[a], hi[a]);
-	int cut = frameCount != lastFrame + 1 || areaCur != lastArea || w != lastW || h != lastH ||
-	          g[0] - lastG[0] > 24 || lastG[0] - g[0] > 24 || g[1] - lastG[1] > 24 || lastG[1] - g[1] > 24;
-	for (int a = 0; a < 2; a++) {
-		if (cut) { off[a] = T[a]; vel[a] = 0; continue; }
-		/* the box stopping the view: the target moves with the camera, followed exactly */
-		int dT = T[a] - lastT[a], dg = g[a] - lastG[a];
-		if ((dT < 0 ? -dT : dT) <= (dg < 0 ? -dg : dg)) off[a] += dT;
-		float err = T[a] - off[a];
-		if (err > 0.5f || err < -0.5f) {
-			float want = err * 0.15f;
-			if (want > EASE_MAX) want = EASE_MAX; if (want < -EASE_MAX) want = -EASE_MAX;
-			if (want > vel[a] + 1) want = vel[a] + 1; if (want < vel[a] - 1) want = vel[a] - 1;
-			vel[a] = want;
-			off[a] += vel[a];
-			if ((err > 0 && off[a] >= T[a]) || (err < 0 && off[a] <= T[a])) { off[a] = T[a]; vel[a] = 0; }
-		} else { off[a] = T[a]; vel[a] = 0; }
-		if (off[a] < 0) off[a] = 0;
-		if (off[a] > n[a] - sc[a]) off[a] = n[a] - sc[a];
+/* how much of a w x h view the current area's big rooms fill, on average */
+static double fit_cover(int w, int h) {
+	double sum = 0; int n = 0;
+	int x0 = 128, x1 = -1, y0 = 128, y1 = -1;
+	for (int y = 0; y < 128; y++) for (int x = 0; x < 128; x++)
+		if (piece[y][x] && pieceSize[piece[y][x]] >= MERGE_MIN) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+	for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) {
+		if (!piece[y][x] || pieceSize[piece[y][x]] < MERGE_MIN) continue;
+		int l = (int)place_axis(x * 240, SCREEN_W, w, x0 * 240, (x1 + 1) * 240), t = (int)place_axis(y * 160, SCREEN_H, h, y0 * 160, (y1 + 1) * 160);
+		long in = 0;
+		for (int cy = floordiv(t, 160); cy <= floordiv(t + h - 1, 160); cy++)
+			for (int cx = floordiv(l, 240); cx <= floordiv(l + w - 1, 240); cx++) {
+				if (cx < 0 || cy < 0 || cx >= 128 || cy >= 128 || !chunk_in_area(cx, cy)) continue;
+				int a = l > cx * 240 ? l : cx * 240, b = l + w < (cx + 1) * 240 ? l + w : (cx + 1) * 240;
+				int c = t > cy * 160 ? t : cy * 160, d = t + h < (cy + 1) * 160 ? t + h : (cy + 1) * 160;
+				in += (long)(b - a) * (d - c);
+			}
+		sum += (double)in / ((double)w * h); n++;
 	}
-	lastT[0] = T[0]; lastT[1] = T[1];
-	lastFrame = frameCount; lastArea = areaCur; lastW = w; lastH = h; lastG[0] = g[0]; lastG[1] = g[1];
-	*pox = (int)(off[0] + 0.5f);
-	*poy = (int)(off[1] + 0.5f);
+	return n ? sum / n : 1;
+}
+
+static void fit_target(void) {
+	static u32 key = ~0u; static int kw, kh, areaH_;
+	view_fit_w = view_fit_h = view_fit_gba = 0;
+	int aw = view_asked_w, ah = view_asked_h;
+	if (roomX1 < 0 || !aw || !settings.fitRooms) return;
+	int cells = 0;
+	for (int y = roomY0; y <= roomY1; y++) for (int x = roomX0; x <= roomX1; x++) cells += room[y][x] == 1;
+	int H;
+	if (cells < MERGE_MIN) {
+		int bw = (roomX1 - roomX0 + 1) * 240, bh = (roomY1 - roomY0 + 1) * 160;
+		H = ah < bh ? ah : bh;
+		if ((long)bw * ah / aw < H) H = (int)((long)bw * ah / aw);
+		view_fit_gba = cells == 1;
+	} else {
+		if (key != roomKey || kw != aw || kh != ah) {
+			key = roomKey; kw = aw; kh = ah;
+			static const int steps[] = { 960, 800, 640, 560, 480, 400, 320, 280, 240, 200, 160 };
+			double c = fit_cover(aw, ah);
+			areaH_ = ah;
+			for (unsigned i = 0; i < sizeof steps / sizeof *steps && c < FIT_COVER; i++)
+				if (steps[i] < areaH_) { areaH_ = steps[i]; c = fit_cover(areaH_ * aw / ah, areaH_); }
+			fprintf(stderr, "fit: frame %ld area %d: view height %d of %d (%.0f%% filled)\n", frameCount, areaCur, areaH_, ah, c * 100);
+		}
+		H = areaH_;
+	}
+	if (H < SCREEN_H) H = SCREEN_H;
+	view_fit_h = H; view_fit_w = H * aw / ah;
+}
+
+/* the size of the next frame's view (from the size asked for) */
+static float easeFrom[4], easeH0;    /* the box and height eased from */
+static int easeT = EASE;
+static float ease_k(void) { float t = easeT >= EASE ? 1 : (float)easeT / EASE; return t * t * (3 - 2 * t); }
+void view_fit_apply(int *w, int *h) {
+	static int lw, lh;
+	view_asked_w = *w; view_asked_h = *h;
+	if (view_fit_h && view_fit_h < *h) {
+		float k = ease_k(), f = easeH0 + (view_fit_h - easeH0) * k;
+		int hh = (int)(f + 0.5f) & ~1;
+		if (fitCut || !easeH0) hh = view_fit_h & ~1;
+		if (hh > *h) hh = *h;
+		*w = (int)((long)hh * *w / *h) & ~1; *h = hh;
+	} else if (view_fit_h && !fitCut && easeT < EASE && easeH0) {
+		int hh = (int)(easeH0 + (*h - easeH0) * ease_k() + 0.5f) & ~1;
+		*w = (int)((long)hh * *w / *h) & ~1; *h = hh;
+	}
+	if (*w < SCREEN_W) *w = SCREEN_W;
+	if (*h < SCREEN_H) *h = SCREEN_H;
+	fitNow = *h; fitCut = 0;
+	if (*w != lw || *h != lh) { if (easeT >= EASE || !lw) fprintf(stderr, "fit: frame %ld view size -> %dx%d\n", frameCount, *w, *h); lw = *w; lh = *h; }
+}
+
+/* where the GBA screen is in the view */
+static void view_offset(int w, int h, int *pox, int *poy) {
+	static long lastFrame = -10;
+	static int lastArea = -1, lastFit;
+	static s32 lastG[2], lastBox[4];
+	static float cur[4];
+	s32 g[2] = { gbaGX, gbaGY }, box[4] = { extL, extT, extR, extB };
+	int cut = frameCount != lastFrame + 1 || areaCur != lastArea ||
+	          g[0] - lastG[0] > 24 || lastG[0] - g[0] > 24 || g[1] - lastG[1] > 24 || lastG[1] - g[1] > 24;
+	int moved = memcmp(box, lastBox, sizeof box) || view_fit_h != lastFit;
+	if (cut) { easeT = EASE; fitCut = view_fit_h != lastFit; easeH0 = view_fit_h ? view_fit_h : h; }
+	else if (moved) {
+		/* from what the view shows now: far edges count as no further than two views away */
+		for (int i = 0; i < 4; i++) {
+			float v = cur[i], c = g[i & 1], r = 2.0f * (i & 1 ? h : w);
+			easeFrom[i] = v < c - r ? c - r : v > c + r ? c + r : v;
+		}
+		easeH0 = fitNow ? fitNow : h; easeT = 0;
+	}
+	if (easeT < EASE) easeT++;
+	float k = ease_k();
+	for (int i = 0; i < 4; i++) {
+		float c = g[i & 1], r = 2.0f * (i & 1 ? h : w), v = box[i];
+		if (easeT < EASE) { v = v < c - r ? c - r : v > c + r ? c + r : v; v = easeFrom[i] + (v - easeFrom[i]) * k; }
+		cur[i] = v;
+	}
+	/* the room left: gone once the GBA screen is out of it and the framing is still */
+	if (roomLeaving && easeT >= EASE) {
+		int inside = 1;
+		for (int y = floordiv(gbaGY, 160); y <= floordiv(gbaGY + SCREEN_H - 1, 160); y++)
+			for (int x = floordiv(gbaGX, 240); x <= floordiv(gbaGX + SCREEN_W - 1, 240); x++)
+				if (x >= 0 && y >= 0 && x < 128 && y < 128 && !room[y][x] && roomOld[y][x]) inside = 0;
+		if (inside) roomLeaving = 0;
+	}
+	float a = place_axis(g[0], SCREEN_W, w, cur[0], cur[2]), b = place_axis(g[1], SCREEN_H, h, cur[1], cur[3]);
+	int ox = (int)(g[0] - a + 0.5f), oy = (int)(g[1] - b + 0.5f);
+	*pox = ox < 0 ? 0 : ox > w - SCREEN_W ? w - SCREEN_W : ox;
+	*poy = oy < 0 ? 0 : oy > h - SCREEN_H ? h - SCREEN_H : oy;
+	memcpy(lastBox, box, sizeof box); lastFit = view_fit_h;
+	lastFrame = frameCount; lastArea = areaCur; lastG[0] = g[0]; lastG[1] = g[1];
+}
+
+/* ------------------------------------------------------------ past the edges
+ *
+ * What is outside the room is not in the game: no level is made up there. The
+ * ground's main colour goes on below it (the lawn stays green, the desert
+ * sand), and a plain sky above; the last row fades into it. Where there is no
+ * main colour, and sideways, the edge ends in a short fade to black.
+ */
+#define FADE 40
+#define ROOM(x, y) ((x) >= 0 && (y) >= 0 && (x) < 128 && (y) < 128 && (room[y][x] || (roomLeaving && roomOld[y][x])))
+#define MAX_COLS 64
+/* add the colours of a chunk's last 8 rows (from the ROM's graphics) to col[] / cnt[]; the pixels looked at */
+static int ground_colours(int cx, int cy, u16 *col, int *cnt, int *n) {
+	const struct Layer *L = NULL;
+	for (int b = 1; b < 4; b++) if (layers[b].on && layers[b].idx == 0) L = &layers[b];
+	int p = labels[cy][cx].pair, c = p >= 0 ? cache_get(areaCur, p >> 4, p & 15) : -1;
+	if (!L || L->backdrop || c < 0) return 0;
+	const struct GfxCache *g = &gcache[c];
+	s32 x0 = cx * 240 - areaPxL, y0 = cy * 160 - areaPxT;
+	int all = 0;
+	for (int y = 153; y < 160; y += 3)
+		for (int x = 0; x < 240; x += 2, all++) {
+			u16 e; int ty;
+			if (!native_entry(L, x0 + x, y0 + y, &e, &ty)) continue;
+			int fx = (x0 + x) & 7;
+			if (e & 0x400) fx = 7 - fx;
+			if (e & 0x800) ty = 7 - ty;
+			u32 a = L->charBase + (e & 0x3FF) * 32 + ty * 4 + (fx >> 1);
+			if (a >= 0x10000) continue;
+			u8 i = ((g->own[a] ? g->tv[a] : bgv[a]) >> ((fx & 1) * 4)) & 15;
+			if (!i) continue;
+			int pi = (e >> 12) * 16 + i, k = 0;
+			u16 v = (g->palOwn[pi] ? g->tp[pi] : BGPAL16(pi)) & 0x7FFF;
+			while (k < *n && col[k] != v) k++;
+			if (k == *n) { if (*n == MAX_COLS) continue; col[k] = v; cnt[k] = 0; ++*n; }
+			cnt[k]++;
+		}
+	return all;
+}
+/* the main colour of the ground along the room's edge above chunk (cx, cy): of the whole run of such chunks, or -1 */
+static int ground_main(int cx, int cy) {
+	static int memo[128][128]; static u32 key;
+	u32 k = labelKey ^ (u32)(roomX0 << 24 | roomX1 << 16 | roomY0 << 8 | roomY1) ^ (u32)roomLeaving << 31;
+	if (key != k) { key = k; memset(memo, 0xFF, sizeof memo); }   /* -1: not worked out, -2: none */
+	if (memo[cy][cx] != -1) return memo[cy][cx] < 0 ? -1 : memo[cy][cx];
+	int a = cx, b = cx, n = 0, cnt[MAX_COLS], all = 0, best = 0;
+	u16 col[MAX_COLS];
+	while (!ROOM(a - 1, cy) && ROOM(a - 1, cy - 1)) a--;
+	while (!ROOM(b + 1, cy) && ROOM(b + 1, cy - 1)) b++;
+	for (int x = a; x <= b; x++) all += ground_colours(x, cy - 1, col, cnt, &n);
+	for (int i = 1; i < n; i++) if (cnt[i] > cnt[best]) best = i;
+	int r = n && all && cnt[best] * 100 >= all * 35 ? col[best] : -2;
+	for (int x = a; x <= b; x++) memo[cy][x] = r;
+	return r < 0 ? -1 : r;
+}
+static void edges_fill(int w, int h, s32 left, s32 top) {
+	for (int cy = floordiv(top, 160); cy <= floordiv(top + h - 1, 160); cy++)
+		for (int cx = floordiv(left, 240); cx <= floordiv(left + w - 1, 240); cx++) {
+			if (ROOM(cx, cy)) continue;
+			int X0 = cx * 240 - left, Y0 = cy * 160 - top;
+			int nb[4] = { ROOM(cx - 1, cy), ROOM(cx + 1, cy), ROOM(cx, cy - 1), ROOM(cx, cy + 1) };
+			u32 to = 0; int far = 0;
+			/* ground: from the nearest room chunk above, up to three away */
+			for (int d = 1; d <= 3; d++) if (ROOM(cx, cy - d)) {
+				int c = ground_main(cx, cy - d + 1);
+				if (c >= 0) { to = to_rgb(bright(c)); far = 1; }
+				break;
+			}
+			/* sky: the nearest room chunk below, its top row of one colour in the picture */
+			for (int d = 1; d <= 3 && !far && !nb[2]; d++) if (ROOM(cx, cy + d)) {
+				int y = (cy + d) * 160 - top, n = 0, same = 0; u32 c = 0;
+				if (y < 0 || y >= h) break;
+				for (int x = X0 < 0 ? 0 : X0; x < X0 + 240 && x < w; x++) {
+					if ((view_layers[(size_t)y * w + x] & 7) == 4) continue;
+					u32 v = view_frame[(size_t)y * w + x];
+					if (!n) c = v;
+					n++; same += v == c;
+				}
+				if (n > 8 && same == n) { to = c; far = 1; }
+				break;
+			}
+			if (!far && !nb[0] && !nb[1] && !nb[2] && !nb[3]) continue;
+			for (int y = Y0 < 0 ? 0 : Y0; y < Y0 + 160 && y < h; y++)
+				for (int x = X0 < 0 ? 0 : X0; x < X0 + 240 && x < w; x++) {
+					size_t i = (size_t)y * w + x;
+					if (view_layers[i] != 0x77) continue;
+					int cxp = x - X0, cyp = y - Y0, best = FADE, side = -1;
+					int dist[4] = { cxp, 239 - cxp, cyp, 159 - cyp };
+					for (int k = 0; k < 4; k++) if (nb[k] && dist[k] < best) { best = dist[k]; side = k; }
+					u32 c = to; int f = 0;
+					if (side >= 0) {
+						int m = best & 15; if (m > 7) m = 15 - m;   /* the last 8 pixels, back and forth */
+						int sx = side == 0 ? X0 - 1 - m : side == 1 ? X0 + 240 + m : x, sy = side == 2 ? Y0 - 1 - m : side == 3 ? Y0 + 160 + m : y;
+						int sl = sx >= 0 && sy >= 0 && sx < w && sy < h ? view_layers[(size_t)sy * w + sx] & 7 : 0;
+						if (sl >= 1 && sl <= 3) {   /* (not text boxes and sprites) */ c = view_frame[(size_t)sy * w + sx]; f = (FADE - best) * (far ? 224 : 160) / FADE; }
+					}
+					#define MIX(s) (((c >> s & 255) * f + (to >> s & 255) * (256 - f)) >> 8 << s)
+					view_frame[i] = MIX(16) | MIX(8) | MIX(0);
+					#undef MIX
+					view_layers[i] = 0x88;
+				}
+		}
 }
 
 /* ------------------------------------------------------------ frame */
@@ -1501,6 +1865,25 @@ void view_gba_origin(int *ox, int *oy) { *ox = lastOx; *oy = lastOy; }
 void view_gba_global(int *x, int *y) { *x = lastGbaX; *y = lastGbaY; }
 
 static int view_render_frame(void);
+static void pix_debug(int x, int y, s32 left, s32 top) {
+	int cx = floordiv(left + x, 240), cy = floordiv(top + y, 160);
+	const struct Look *K = look_at(cx, cy);
+	fprintf(stderr, "pix: frame %ld %d,%d world %d,%d chunk %d,%d room %d lay %02X look %d src %d pair %02X cell %03X label %d level %d\n", frameCount, x, y, left + x, top + y, cx, cy, room[cy][cx],
+	        view_layers[(size_t)y * view_w + x], chunkLook[cy][cx], K ? K->src : -1, labels[cy][cx].pair & 0xFF, labels[cy][cx].cell, labels[cy][cx].how, chunk_level(cx, cy, areaCur));
+	for (int b = 1; K && b < 4; b++) {
+		const struct Layer *L = &K->lay[b];
+		if (!L->on) { fprintf(stderr, "pix:  bg%d off\n", b); continue; }
+		int l = y - lastOy; s32 lx = L->x - lastOx + L->pdx + x, ly = L->y + l + L->pdy;
+		u16 e = 0; int ty = 0, ok = native_entry(L, lx, ly, &e, &ty), fxp = lx & 7;
+		if (e & 0x400) fxp = 7 - fxp;
+		if (e & 0x800) ty = 7 - ty;
+		u32 a = L->charBase + (e & 0x3FF) * 32 + ty * 4 + (fxp >> 1);
+		const struct GfxCache *c = K->src > 0 ? &gcache[K->src - 1] : NULL;
+		int i = a < 0x10000 ? ((c && c->own[a] ? c->tv[a] : bgv[a]) >> ((fxp & 1) * 4)) & 15 : 0, pi = (e >> 12) * 16 + i;
+		fprintf(stderr, "pix:  bg%d L%d prio %d scale %X,%X at %d,%d running %d entry %04X (%d) tile own %d slot %d own %d colour %04X live %04X\n", b, L->idx, L->prio, L->scx, L->scy, lx, ly, K->fxOn[b], e, ok,
+		        c && a < 0x10000 ? c->own[a] : -1, pi, c ? c->palOwn[pi] : -1, K->colr[pi], BGPAL16(pi));
+	}
+}
 /* the wide view on / off, logged with why (each switch is a jump between the
    wide view and the GBA picture zoomed to the window) */
 int view_render(void) {
@@ -1520,7 +1903,7 @@ int view_render(void) {
 }
 static int view_render_frame(void) {
 	effects_frame();
-	set_ranges(view_w, view_h);
+	set_ranges(view_asked_w ? view_asked_w : view_w, view_asked_h ? view_asked_h : view_h);   /* (not the zoom: what is awake does not depend on it) */
 	view_active = 0;
 	view_gba_pasted = 0;
 	/* the cells sprites are listed from (sprites.c): every place the GBA
@@ -1598,14 +1981,12 @@ static int view_render_frame(void) {
 	left = gbaGX - ox; top = gbaGY - oy;
 	/* backdrops scroll with the view's camera: the view's centre moved off the
 	   GBA screen's centre by (dx, dy) moves a layer of speed sc by d * sc / 0x100 */
-	{
-		s32 dx = (w - SCREEN_W) / 2 - ox, dy = (h - SCREEN_H) / 2 - oy;
-		for (int b = 1; b < 4; b++) {
-			struct Layer *L = &layers[b];
-			if (!L->on || !L->backdrop) continue;
-			L->pdx = (dx * (L->scx - 0x100)) >> 8;
-			L->pdy = (dy * (L->scy - 0x100)) >> 8;
-		}
+	s32 dx = (w - SCREEN_W) / 2 - ox, dy = (h - SCREEN_H) / 2 - oy;
+	for (int b = 1; b < 4; b++) {
+		struct Layer *L = &layers[b];
+		if (!L->on || !L->backdrop) continue;
+		L->pdx = (dx * (L->scx - 0x100)) >> 8;
+		L->pdy = (dy * (L->scy - 0x100)) >> 8;
 	}
 	if (dbgo.logView) fprintf(stderr, "F%ld area %d gba %d,%d ext %d..%d x %d..%d ox %d oy %d layers %d%d%d\n", frameCount, areaCur, gbaGX, gbaGY,
 	                          extL, extR, extT, extB, ox, oy, layers[1].on, layers[2].on, layers[3].on);
@@ -1614,23 +1995,13 @@ static int view_render_frame(void) {
 	view_ext_up = oy; view_ext_down = h - oy - SCREEN_H;
 	lastOx = ox; lastOy = oy;
 	lastGbaX = gbaGX; lastGbaY = gbaGY;
-	chunk_sources(left, top, w, h);
+	chunk_looks(left, top, w, h, dx, dy);
 	draw_hud(w, h, ox, oy);
 	render_rows(w, h, ox, oy);
-	/* labelcheck: outside the GBA screen every drawn stage layer pixel must
-	   be one of its chunk's labelled layers (motioncheck fails on these) */
-	if (view_labels) {
-		long bad = 0;
-		for (int y = 0; y < h; y += 4)
-			for (int x = 0; x < w; x += 4) {
-				if (x >= ox && x < ox + SCREEN_W && y >= oy && y < oy + SCREEN_H) continue;
-				int bg = view_layers[(size_t)y * w + x] & 15;
-				if (bg < 1 || bg > 3 || !layers[bg].on) continue;
-				int cx = floordiv(left + x, 240), cy = floordiv(top + y, 160);
-				if (!(label_layers(cx, cy) >> layers[bg].idx & 1)) bad++;
-			}
-		if (bad) fprintf(stderr, "labelcheck: frame %ld area %d %ld samples drawn off-label\n", frameCount, areaCur, bad);
-	}
+	edges_fill(w, h, left, top);
+	{ static int px = -1, py; static long pf;   /* (debug) PIXDEBUG=FRAME:X:Y: what a view pixel is drawn from */
+	  if (px == -1) { const char *e = getenv("PIXDEBUG"); px = -2; if (e) sscanf(e, "%ld:%d:%d", &pf, &px, &py); }
+	  if (px >= 0 && frameCount == pf) pix_debug(px, py, left, top); }
 	view_active = 1;
 	return 1;
 }
@@ -1644,10 +2015,11 @@ void view_chunk_report(void) {
 	for (int cy = floordiv(vt, 160); cy <= floordiv(vt + view_h - 1, 160); cy++)
 		for (int cx = floordiv(vl, 240); cx <= floordiv(vl + view_w - 1, 240); cx++) {
 			if (cx < 0 || cy < 0 || cx >= 128 || cy >= 128) continue;
-			int s = chunkSrc[cy][cx];
+			const struct Look *K = look_at(cx, cy);
+			int s = K ? K->src : -1;
 			n[s < 0 ? 0 : s == 0 ? 1 : 2]++;
 			fprintf(stderr, "viewchunks: chunk %d,%d room %d src %d sets %02X pair %02X level %d layers %d\n", cx, cy, room[cy][cx], s,
-			        chunk_sets(cx, cy, areaCur) & 0xFF, chunk_pair(cx, cy, areaCur) & 0xFF, chunk_level(cx, cy, areaCur), chunkLayers[cy][cx]);
+			        chunk_sets(cx, cy, areaCur) & 0xFF, chunk_pair(cx, cy, areaCur) & 0xFF, chunk_level(cx, cy, areaCur), labels[cy][cx].layers);
 		}
 	snprintf(dbg_check_result, 400, "viewchunks: frame %ld area %d room %d..%d x %d..%d loaded %04X %04X: %d not drawn, %d live, %d decoded (%d set pairs cached)",
 	         frameCount, areaCur, roomX0, roomX1, roomY0, roomY1, GFX_SET_A, GFX_SET_B, n[0], n[1], n[2], nCache);
@@ -1662,7 +2034,8 @@ int view_shown_at(int gx, int gy) { return in_extent(gx, gy); }
 int view_cell(int gx, int gy) { return roomX1 < 0 ? -1 : in_extent(gx, gy); }
 int view_chunk_src(int cx, int cy) {
 	if (cx < 0 || cy < 0 || cx >= 128 || cy >= 128) return -2;
-	return chunkSrc[cy][cx];
+	const struct Look *K = look_at(cx, cy);
+	return K ? K->src : -1;
 }
 int view_crop_rect(float *l, float *t, float *r, float *b) {
 	if (!view_active || roomX1 < 0) return 0;
