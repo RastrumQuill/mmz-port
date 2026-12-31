@@ -90,8 +90,10 @@ static const struct LayerFx kDrawFx[] = {
 /* the palette animations a handler plays (0xFFFF ends the list): those that
    run while progress byte fb has bits fm (inv: has not); bank: the 16-colour
    palette they go to instead of their own (0: their own); step: one of 8 by
-   the layer's x, from x0 on, one per `per` pixels */
-struct LayerPal { u32 addr; u16 ids[6]; u8 n, fb, fm, inv, bank; s16 x0, per; };
+   the layer's x, from x0 on, one per `per` pixels; cam: none before x0. m3's sky
+   goes dark this way as the camera goes through one chunk: the chunks before and
+   after it have the same steps (0xB is the last), or the sky ends at a line */
+struct LayerPal { u32 addr; u16 ids[6]; u8 n, fb, fm, inv, bank; s16 x0, per; u8 cam; };
 static const struct LayerPal kLayerPal[] = {
 	{ 0x0800A068, { 0x1C, 0x1E }, 2 },
 	{ 0x0800A1D0, { 0x68 }, 1 },
@@ -103,11 +105,12 @@ static const struct LayerPal kLayerPal[] = {
 	{ 0x0800A5AC, { 0x66, 0x67 }, 2 },
 	{ 0x0800A620, { 0x68 }, 1 },
 	{ 0x0800AB78, { 3 }, 1 },
-	{ 0x0800AB8C, { 0xB }, 1 },
+	{ 0x0800AB8C, { 4 }, 1, .x0 = 0x10E0, .per = 30, .cam = 1 },
 	{ 0x0800AB8C, { 0x6F }, 1, .fb = 0x0F, .fm = 0x40 },
-	{ 0x0800ABE0, { 4 }, 1, .x0 = 0x10E0, .per = 30 },
+	{ 0x0800ABE0, { 4 }, 1, .x0 = 0x10E0, .per = 30, .cam = 1 },
 	{ 0x0800ABE0, { 0x6F }, 1, .fb = 0x0F, .fm = 0x40 },
 	{ 0x0800AC68, { 0x48 }, 1 },
+	{ 0x0800AC68, { 4 }, 1, .x0 = 0x10E0, .per = 30, .cam = 1 },
 	{ 0x0800AC7C, { 0x49 }, 1 },
 	{ 0x0800AD4C, { 0x6F }, 1, .fb = 0x0F, .fm = 0x40 },
 	{ 0x0800AD98, { 0x70 }, 1, .fb = 0x0F, .fm = 0x40 },
@@ -170,4 +173,11 @@ static const struct LayerArt kLayerArt[] = {
 	   above; with the cave's own colours it is a bright orange block */
 	{ 0x08298998, 0x4A, 0x4A, 0x43, .entry = 0x2001 },
 	{ 0x08298834, 0x4A, 0x4A, 0x43, .entry = 0x2001 },
+	/* area 4 (the desert, m7, m9-m12): the western half's sky and dunes behind the
+	   ruins, and the chunks between the halves behind the pits east of them (other
+	   sets): brown columns of bricks in the sky */
+	{ 0x082983C4, 0x59, 0x5B, 0x09 },
+	{ 0x082983C4, 0x38, 0x3B, 0x01 },
+	{ 0x082983C4, 0x44, 0x44, 0x01 },
+	{ 0x082983C4, 0x4D, 0x4D, 0x01 },
 };

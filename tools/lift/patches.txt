@@ -20,3 +20,11 @@
 0x0800E4E8 CULL_WINDOW_X
 0x0800E4F4 CULL_RANGE_Y
 0x0800E4FA CULL_WINDOW_Y
+# Fliers that come in from the left start just left of the screen: kind 3
+# subtype 8 (sub_0804F584, 0xA0 left of the camera's centre, then 3 pixels a
+# frame for 0x50 frames) and subtype 17 (sub_080547DC, 0x98 left).
+0x0804F5B8 FLYIN8_X
+0x0804F5BE FLYIN8_TIME
+0x0804F62E FLYIN8_TIME
+0x0804F636 FLYIN8_TIME
+0x08054834 FLYIN17_X

@@ -21155,7 +21155,7 @@ L_08054820:;
     LIFT_CYC(2);
     cpu.r[0] = R32(cpu.r[0] + 0x38);
     LIFT_CYC(2);
-    cpu.r[2] = 0xFFFF6800;
+    cpu.r[2] = LIFT_IMM(FLYIN17_X, 0xFFFF6800);
     LIFT_CYC(1);
     cpu.r[0] = ADDS(cpu.r[0], cpu.r[2]);
     LIFT_CYC(1);

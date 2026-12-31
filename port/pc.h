@@ -26,6 +26,10 @@ void ppu_affine_written(u32 o);
 struct ExtSprite { int x, y; u16 a0, a1, a2; int wx, wy, sections; };
 int view_obj_sections(u32 node);   /* view.c */
 extern const struct ExtSprite *view_sprites;
+/* mission 4's machine: an object drawn as a 128x72 picture on BG2, which the game moves out of sight while the
+   object is off the GBA screen. Where it really is, from the GBA screen's top-left (sprites.c, sprite list's frame) */
+struct ViewMachine { int on, x, y; };
+extern struct ViewMachine view_machine;
 extern int view_sprite_count;                     /* -1: not made (OAM is used) */
 void sprites_commit(void);
 

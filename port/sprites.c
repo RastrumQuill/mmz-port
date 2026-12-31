@@ -37,6 +37,8 @@
 static struct ExtSprite lists[2][MAX_EXT];
 static int counts[2];
 static int building;           /* index of the list being made */
+static struct ViewMachine machines[2];
+struct ViewMachine view_machine;
 
 const struct ExtSprite *view_sprites;
 int view_sprite_count = -1;    /* -1: none (use OAM) */
@@ -127,6 +129,12 @@ static void run_gba_pass(u32 r, u32 pivot) {
 			}
 			call_task(node, pivot);
 			collect(from, 0, 0, !pure_callback(peek32(node + 4)));
+			if ((peek32(node + 4) & ~1u) == 0x0805DB54) {   /* mission 4's machine, on BG2: as its callback places it */
+				u32 obj = peek32(node + 8);
+				machines[building].on = 1;
+				machines[building].x = (s32)(peek32(obj + 0x4C) - peek32(pivot + 8) + 0x600) >> 8;
+				machines[building].y = (s32)(peek32(obj + 0x50) - peek32(pivot + 12) - 0x100) >> 8;
+			}
 		}
 }
 
@@ -202,6 +210,8 @@ void sprites_commit(void) {
 	sprite_commits++;
 	view_sprites = lists[building];
 	view_sprite_count = counts[building];
+	view_machine = machines[building];
 	building ^= 1;
 	counts[building] = 0;
+	machines[building].on = 0;
 }
