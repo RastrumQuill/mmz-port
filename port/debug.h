@@ -13,7 +13,8 @@ struct Location {
 };
 void loc_now(struct Location *l);
 void loc_format(const struct Location *l, char *out, size_t n);   /* the bookmark line */
-int loc_parse(const char *s, struct Location *l);                  /* 1 if it is one */
+int loc_parse(const char *s, struct Location *l);                  /* 1 if it is one the game can go to */
+extern const char *loc_error;   /* why the last loc_parse said no */
 
 /* the warp: from the title to the bookmark (see debug.c) */
 void warp_start(const struct Location *l);

@@ -4,26 +4,21 @@ The wide view shows more of each stage than the GBA's 240x160 screen did. The le
 (`view.c` draws stage layers from it, not from video memory), but some places have nothing: the game never
 needed them. This is how the port handles them, and what is still open.
 
-## 1. Rooms smaller than the view: fit (built, `fit_small_rooms`)
+## 1. Rooms smaller than the view: zoom (`fit_rooms`)
 
-An area's chunks have a bounding box. When the box is smaller than the view in either direction, the view is
-shrunk to the largest size with the same shape that fits inside it (never smaller than 240x160), and the
-picture is scaled up to the window as usual: the room fills the screen instead of floating in black. The size
-eases over about 15 frames when it changes, and changes only when the area does (doors, area changes).
-Off: the old behaviour (the room centred, black around it).
+An area whose rooms are smaller than the view is shown zoomed in, with one zoom for the whole area, so the
+picture changes size only through a door. A small room (a boss's, a door's) is shown as big as fits. See
+docs/renderer.md, 6. Off: always the size asked for.
 
-## 2. Areas that are not rectangles: fill (built, `fill_gaps`)
+## 2. Past a room's edges: the ground and the sky go on
 
-Empty chunks inside the bounding box (an L-shaped area, the space below the first room) are filled once per
-area, below the level only (worked out once into `fills.bin`, `make -C port fills`): each empty 16x16
-metatile repeats the lowest real metatile above it in its column, so posts, pillars and walls go on down, drawn
-with the graphics of the real chunk above. Gaps above or beside the level (sky, open space) stay as they are.
+No level is made up. Below the room its ground's main colour goes on (worked out from the level's graphics),
+above it a sky of one colour; the last pixels fade into it. Where there is no such colour, and sideways, the
+edge ends in a short fade to black (`edges_fill` in view.c; layer map bit 3).
 
-(Tried first: a wave function collapse over the area's metatiles, then extending every edge. Both put blocks
-where they do not belong: the commonest wall block in stacks, a lamp's top up into the sky, stripes in the
-desert sky.)
-
-Filled cells are only pictures: collision, enemies and the game itself do not see them.
+(Tried before and removed: repeating each column's lowest metatile, extending every edge, and wave function
+collapse over the area's tiles, worked out offline into `fills.bin`. They put blocks where they do not belong:
+stacks of wall blocks, a lamp's top up into the sky, seams.)
 
 ## 3. Per-line scroll effects: worked out per layer (built, `MMZ_LINE_FX=0` turns it off)
 
@@ -46,16 +41,7 @@ are smooth when scaled up.
 
 ## 4. Still open
 
-- **Outside the bounding box** of an area that is bigger than the view (the view keeps inside the box, so this
-  shows only at its edges when the box is narrower than the view in one direction and fit is off).
-- **Single-screen rooms with special graphics** (boss rooms, elevators, the base): their layers are often not
-  stage chunk layers at all, so neither fit nor fill applies; the GBA picture is shown in the middle. Options:
-  1. fit (zoom to 240x160 for those rooms: what the GBA showed, full screen);
-  2. graphics the game has elsewhere: several rooms appear in cutscenes, in the intro, or as larger
-     backgrounds (title, stage select). `asset.gfx` / `asset.map` (DTK) can export them; a per-room table could
-     map a room to a picture to draw behind its edges (hand-picked, checked in, no generated content);
-  3. extending the room's background layer by mirroring/tiling its edge columns (cheap; works for skies and
-     plain walls, poor for detailed ones).
+- **Rooms with graphics that are not stage layers** (some full-screen scenes): the GBA picture is shown.
 - **Effects sized for the GBA screen**: windows that span the whole GBA screen now span the view (the rain
   that showed as a small box). Per-line scroll effects: see 3.
 - **Area 2's train** wraps its far layer every 240 px (one chunk); a wider view may show the wrap.

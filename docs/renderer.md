@@ -1,8 +1,8 @@
 # Native renderer (wide view)
 
-Status: design + stage 1 (BG layers) + stage 2 (sprites). Replaces the reactive wide view (port/view.c up to 79d18387), which drew
-the GBA's video memory and bolted a world around it (shown/kept maps, chunkOff, crop, VRAM-matched layers).
-The PPU emulation (port/ppu.c) stays as the reference picture and the fallback.
+Status: built (port/view.c, port/layerfx.h, port/sprites.c). The PPU emulation (port/ppu.c) stays as the
+reference picture and for what the view does not draw (menus, full-screen scenes).
+The comments in view.c are the reference; this is the overview.
 
 ## 1. Principle
 
@@ -16,18 +16,23 @@ The PC picture is rendered from **game state**, not from hardware registers or v
 - Nothing depends on what was visited, what was in VRAM before, or the output size (size only changes how much
   is visible). Same state + same rect -> same pixels.
 
-## 2. Data flow (per frame, at V-blank)
+## 2. Data flow (per frame, at V-blank; view_render_frame)
 
 ```
-ROM tables ─┐                            ┌─> Scene.layers[0..2]  (world-space tilemaps, own gfx per chunk)
-RAM state ──┼─> scene_build() (scene.c) ─┼─> Scene.extent        (room chunk mask, per area/room, cut-only)
-            │                            ├─> Scene.camera        (GBA rect in world px)
-            │                            └─> Scene.sprites / fx  (stage 2 / 3)
-            └─> GfxCache (per area, per (hi,lo) set pair, decoded from ROM; built at area load)
-
-scene_render(rect, w, h) ─> rows in parallel: per output pixel -> world (x,y) per layer -> metatile -> tile
-                            -> 4bpp pixel from the chunk's own set -> palette -> composite (priority/blend)
+find_layers      the three stage layers as the game has them now (position, tiles, layout, BG)
+find_fx          per-line effects: which formula, which phase
+room_update      the room: which chunks are drawn (5)
+fit_target       the zoom of this place (6)
+view_offset      where the GBA screen sits in the view (6)
+chunk_looks      a look per different kind of visible chunk (4)
+draw_hud         BG0 split into its elements, moved to the view's edges
+render_rows      rows in parallel: per pixel, chunk -> look -> layers -> tiles -> priority / window / blend
+edges_fill       what is outside the room (5)
 ```
+
+Results: view_frame (0x00RRGGBB) and view_layers, a byte per pixel: top layer | second << 4 (0-3 BG, 4 sprite,
+5 backdrop); 0x66 the GBA picture (on the GBA screen outside the room), 0x77 nothing drawn, 0x88 past the room's
+edge (bit 3).
 
 ## 3. What the game state provides (MMZ1 addresses; see docs/wideview-research.md)
 
@@ -40,84 +45,64 @@ scene_render(rect, w, h) ─> rows in parallel: per output pixel -> world (x,y) 
 | layers 1/2 | their layout (chunk map) + chunkTiles from ROM |
 | BG enable / priority | gBgRegs 0x02004F30 (the game's shadow DISPCNT/BGCNT), not the IO registers |
 | graphics sets | gfxMap per chunk (hi = slot 0, lo = slot 1; 14 = right chunk, 15 = chunk below); sStageGfxSets 0x086B0000 |
-| loaded sets | gStage.gfxSlots 0x02005430 (used only to take live animation, see 4) |
+| loaded sets | gStage.gfxSlots 0x02005430 (which pair is in video memory, see 4) |
+| layer handlers | layerMap cell (bits 0-11: a handler number per layer), handler table at the descriptor's +0x78 |
+| palette animations | 0x02004DA0 (running), table 0x087F0000 |
 | camera | gStage.camera 0x02005200 (centre, 24.8); gCamera 0x02022C44 limits/mode |
 
-## 4. Layers (modelled, stage 1)
+## 4. Chunks and their looks
 
-A layer k is drawn when the game has it set up for the current area (layer.areaId, valid ROM pointers) and its
-BG is on in gBgRegs. A world-space layer pixel at area pixel (lx, ly):
+The GBA has one set of layers, graphics and colours at a time: those of the chunk under its screen's top-left.
+The wide view shows many chunks at once, so each is drawn with its own **look** (struct Look), the way the game
+would show it with its camera there:
 
-- position: layer pixel = output pixel's world position - GBA rect origin + bg.x/y + shake (viewOffset>>8).
-  This is the game's own rule (StageLayer_Draw) evaluated for any output pixel, at any size; parallax falls out
-  of bg.x already carrying scale/offset.
-- layer 0: metatile = gStage.metatiles[row*stride + col] (live patches: doors, blocks). layers 1/2: layout chunk
-  -> chunkTiles -> metatile. metatile -> 4 tilemap entries (bg.metatiles).
-- graphics: the chunk under the pixel's **layer-0 world position** gives the set pair (with the 14/15
-  indirection): exactly the sets the game would have loaded with the camera there. Tiles and palette come from
-  GfxCache[(area, hi, lo)]: the ROM data of both sets decoded once at area load into their own VRAM/palette
-  ranges (masks record which bytes/colours the sets own). Bytes the sets do not own (common tiles, common
-  palettes) are read live (they are the same for every chunk). When the pair equals the loaded slots the live
-  VRAM/palette is used for the whole pair, so tile and palette animations play there; elsewhere the decoded
-  frame shows. The choice depends only on this frame's gfxSlots, never on history.
-- backgrounds (scale != 1:1) repeat sideways and continue their top/bottom rows (a port extension; the data
-  has no repeat).
-- no data at a position (null chunk, outside the layout): transparent (what is behind shows).
+- **Label** (labels_build): from the level data, once per area and progress flags. A chunk's layer map cell (a
+  handler per layer) and its graphics set pair (14 / 15: the right / lower chunk's). A level-15 chunk, or one with
+  no cell or pair, takes its nearest neighbour's (`neighbour`); one with none is `empty` and not drawn.
+  `MMZ_LABELS_TSV=path` appends the table (docs/wideview-labels.tsv via port/tools/labels_tsv.py).
+- **Layers** (look_layer): where the chunk's handler is the one running, the layer is the game's own (position,
+  line effects). Elsewhere it is worked out from the area's setup and **port/layerfx.h**, the table of what each
+  update / draw handler does: scroll speed and offset, position, priority, blending, hidden or shown by a progress
+  flag. Handlers not in the table change nothing. A handler that fills its BG with an effect instead of the
+  level (LF_HIDE) is shown from video memory over the whole view while it runs.
+- **Graphics** (cache_get): the set pair decoded from the ROM. Where the pair is the loaded one, video memory and
+  the live palette are used, so animations play; bytes no set owns (common tiles) are always live; what only other
+  sets own is blank. The frame the game loads another pair is drawn from a copy of the frame before.
+- **Colours** (look_pal): the palette animations the chunk's handlers play (kLayerPal in layerfx.h), at the game's
+  frame if they run, else at the frame they would be on; fades apply (bright).
 
-### Labels (each chunk's background, known ahead)
+Chunks with the same cell and pair share a look. `MMZ_INNER=gba` draws the GBA screen's part as the GBA does, not
+with each chunk's own look.
 
-`labels_build` (view.c) labels every chunk of the area once per area and
-flag key (CUR_AREA, the area's state bits in 0x02005208 -- which area
-descriptor, e.g. above/below ground -- and a hash of the progress block at
-0x02022AD0..+0x1B). A change of key relabels and is logged
-(`labels: ... flags changed`). A label is the stage layers the chunk's layer
-map cell has handlers for and its graphics set pair; a chunk with neither
-(door / edge chunks) takes the nearest labelled chunk's in its row/column
-(`neighbour`), else is flagged `empty`. Outside the GBA screen the renderer
-draws each chunk's labelled layers with its pair decoded from the ROM (gcache),
-whatever video memory holds or the game has on; inside, the PPU's own
-registers and video memory. Layer 0's metatile buffer cells the game has not
-built yet (0) come from the area's layout. A BG the game has not turned on
-yet goes behind everything (priority 3): the area setup's BGCNT is not what the
-layer's handler ends up with (m1 cave BG3: setup 1, handler 3) -- not derived
-from the ROM yet. `MMZ_LABELS=0` restores the old live-VRAM rule;
-`MMZ_LABELS_TSV=path` appends the table (generated: docs/wideview-labels.tsv
-via port/tools/labels_tsv.py). Each frame the renderer checks that no stage
-layer is drawn outside its chunk's labels (`labelcheck:`; motioncheck fails
-on it).
+A layer pixel (native_entry): layer 0 from the live metatile buffer (doors, blocks; cells not built yet come from
+the layout), layers 1 / 2 from layout -> chunk -> metatile. A backdrop (scroll speed not 1:1) follows the view's
+centre, not the GBA screen's; past its painting its edge pixels go on, and it repeats sideways only when it spans
+its layout.
 
-Known gaps: palette bank 1 in m1 (17-31) is loaded by something other than the
-set pair (not in gcache): until the game loads it, those colours come from
-live palettes. BG priorities for not-yet-on layers are a rule, not data.
+## 5. Rooms
 
-## 5. Extent (rooms)
+- **Piece** (pieces_build): chunks of the area joined by a level step of at most 1, not level 15: where the game's
+  camera scrolls freely (sub_080066F8).
+- **Room** (room_add): the camera's piece. A piece of 3 chunks or more (MERGE_MIN) takes the pieces of that size
+  that touch it, and so on; a smaller one (a boss's, a door's room, a shaft) is a room alone.
+  port/tools/regionaudit.py `--rooms-json` works out the same rooms.
+- The level-15 chunks next to the room (walls the GBA screen shows at its edge) are drawn with it, unless empty.
+- The room changes only when the camera's chunk is in another one. Without a cut (a door) the room left stays
+  drawn until the GBA screen is out of it and the framing is still.
+- **Past the edges** (edges_fill): no level is made up. The ground's main colour goes on below (when one colour is
+  35% or more of the ground along the edge), a sky of one colour above; the room's last pixels fade into it over
+  40 px. Elsewhere the edge fades to black. On the GBA screen itself the GBA picture shows.
 
-Computed once per (area, variant, room) and only changed by a cut:
+## 6. Zoom and place
 
-- room = the chunks of the current area (grid nibble) reachable from the camera's chunk without crossing a
-  layerMap level step > 1 or a level-15 chunk (the camera's edge-pull rule, sub_080066F8). Rooms the camera
-  never shows together are never drawn together.
-- recomputed only when the camera's chunk leaves the room (door, teleport, area change, Stage_Init): a cut.
-- level-15 chunks of the area next to the room (the camera never centres there, but they hold the walls / ground
-  the GBA screen shows at the room's edge) are drawn with it; they do not join rooms and are not in its box.
-- outside the room: black, for every layer. The offline gap fill (fills.bin, `fill_gaps`) is not used by this
-  renderer at all: whatever the setting, the picture is the level data; black is where the area grid has no chunk.
-- active camera limits (gCamera mode 4/5) clip the extent as hard edges.
-
-## 6. View placement and size
-
-- The GBA rect is centred, then clamped per axis (place_axis): sideways into the room's box, up/down into the
-  room's rows **under the view's columns** (local_span), then sideways into the room's columns over the rows shown.
-  A room is often not a rectangle (m1: the base corridor is one chunk tall, its room reaches 5 rows down through a
-  shaft 16 chunks away): clamping into the bounding box pinned the GBA rect to the top with 2/3 of the view black.
-- Fit (settings.fitRooms): square pixels; the view height is fitted to the room's height under the current view's
-  columns (not the room box), the width follows the window aspect; never above the asked size, down to the GBA
-  screen (then the GBA picture is shown). The size eases (0.15/frame) when that height changes.
-- Layers whose BG is off on the GBA screen (the handler of the layer map cell under the screen's top-left has
-  none) are drawn outside the GBA rect where the chunk's own cell has a native handler for them, scrolled by the
-  game's rule from the screen position (pos*scale>>8 + offset). Before, such a layer (the m1 cave background) was
-  black in the wide view until the GBA screen's top-left entered the cave, then appeared at once.
-- Nothing about a world pixel depends on the view size.
+- **Zoom** (fit_target, settings.fitRooms): one per area for all its big rooms: the tallest view, up to the size
+  asked for, that they fill to 80% on average (FIT_COVER) over everywhere the camera can be. A small room is shown
+  as big as fits; a room of one chunk as the GBA picture. So it changes only through a door.
+  The player can set a level's zoom in the settings (`area_zoom_N`, settings.areaZoom).
+- **Place** (view_offset, place_axis): the GBA screen centred, the view stopped at the room's box. It moves as the
+  game's camera moves.
+- When the room or the zoom changes without a cut, both go to their new values together over 24 frames (EASE); a
+  cut changes them at once.
 
 ## 7. Sprites (stage 2) and effects (stage 3)
 
@@ -170,17 +155,18 @@ What the game itself culls (game logic, not changed; the view only draws what ex
 
 ### Effects (stage 3)
 
-- Blending/fog/fades: BLDCNT/BLDALPHA/BLDY come from the game's shadow registers per frame and apply to the
-  whole output (they are not positional). Windows over the full GBA width/height extend over the output; small
+- Blending: a chunk whose handlers blend uses their registers (4), others the frame's; a fade of the whole picture
+  goes first and applies everywhere. Windows over the full GBA width/height extend over the output; small
   windows (dialogs) stay in the GBA rect.
 - Line effects (H-blank tables) are functions of the output row relative to the GBA rect (slant, wave bands, the
   area 4 water surface at its world y): fx_regs(row) is sampled per output row at any resolution, so no
-  160-entry table is stretched. Stage 1 keeps the existing recogniser (find_fx).
+  160-entry table is stretched (find_fx recognises them by the layer's draw handler; `MMZ_LINE_FX=0` replays the lines).
 
 ## 8. Fallback
 
-The native picture is used during stage play (game mode 3/4, no event script, a stage layer set up). Menus,
-cutscenes, fades with no stage layer, anything not modelled: the PPU picture, scaled to the window.
+The native picture is used during stage play (game mode 3/4 with layer 0 set up), a stage's own events included
+(`MMZ_EVENTS_GBA=1`: not those). Menus, full-screen scenes and one-chunk rooms: the PPU picture, scaled to the
+window. A few frames the view cannot draw (up to 8) hold the last wide picture.
 
 ## 9. Testing
 
@@ -190,9 +176,10 @@ cutscenes, fades with no stage layer, anything not modelled: the PPU picture, sc
   900x520: zero unexplained pop/block events outside the GBA rect except at cuts (area/room change, teleport).
 - Static (per picture, motioncheck `static`): share of the view outside the GBA rect that is unfilled (layer map
   id 7), the GBA rect pushed off-centre with a mostly unfilled band on the far side, and drawn content outside the
-  GBA rect from another room than the GBA screen's (config `regions` / `regionkey`: regionaudit.py --rooms-json).
+  GBA rect from another room than the GBA screen's (config `regions` / `regionkey`: regionaudit.py --rooms-json;
+  what goes on past the edges and a room just left do not count).
   Limits in the scenario file (`static black_mean 0.08 black_max 0.30 foreign_max 0.01 events_bg 0`); any
-  unexplained BG event (pop/block/layer) also fails the run. Headless runs use the window's fit (`fit_small_rooms`; env MMZ_HEADLESS_NOFIT turns it off).
+  unexplained BG event (pop/block/layer) also fails the run. Headless runs use the window's fit (`fit_rooms`; env MMZ_HEADLESS_NOFIT turns it off).
 - Cross-size: motioncheck's cross-view check: the same world pixel at two view sizes must be equal.
 - Sprites: `MMZ_VIEWCHECK=0 MMZ_VIEWCHECK_SPRITES=1` compares sprite pixels in the GBA rect too. motioncheck's
   `sprite` flag: a sprite appearing / vanishing outside the GBA rect with no sprite near it in the other picture

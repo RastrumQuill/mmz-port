@@ -26,13 +26,11 @@ struct Settings {
 	int viewMode;            /* VIEW_* */
 	int viewW, viewH;        /* VIEW_CUSTOM */
 	int viewHeight;          /* VIEW_WINDOW: world pixels from top to bottom */
-	int hudEdges;
+	int hudEdges;            /* the HUD at the view's edges (else over the GBA area) */
 	int areaZoom[16];        /* per level (area): the view's height there at most, 0: automatic */
-	int fitRooms;            /* small rectangular rooms: the view fits them (zooms in) */
-	int cropUnreach;         /* the wide view stops (and shrinks, zoomed in) where the GBA camera never goes */
-	int fillGaps;            /* empty parts of non-rectangular areas: filled from the area's own tiles */
-	int cpuSpeed;
-	int log;                 /* write mmz.log (stalls, the game's progress) */            /* percent of the GBA's CPU per frame (100: its slowdown as it was) */            /* the HUD at the view's edges (else over the GBA area) */
+	int fitRooms;            /* zoom in where an area's rooms are smaller than the view */
+	int cpuSpeed;            /* percent of the GBA's CPU per frame (100: its slowdown as it was) */
+	int log;                 /* write mmz.log (stalls, the game's progress) */
 	SDL_Scancode keys[BINDS];   /* per GBA button, KEYINPUT order; keys[BIND_QUICK] the quick report key */
 	struct Bind pad[BINDS];  /* recognised controllers: GBA buttons, then hotkeys */
 	struct Bind joy[BINDS];  /* other joysticks (no SDL mapping) */

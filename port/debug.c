@@ -38,6 +38,7 @@
 #define ADDR_CAMERA     0x02022C44u   /* gCamera: x, y at +0x38, target at +0x30 */
 #define ADDR_OVERLAY    0x020236E2u   /* gGameMode.sub: stage play's overlay (1: the terminal's menu) */
 #define ADDR_HITBOXES   0x02004FA0u   /* gHitboxes: flags (bit n: side n cannot be hurt), killMask */
+#define ADDR_STAGE_STEP 0x02022CD4u   /* gStageState.unk_174: how far the stage's events are */
 #define ZERO_X 0x4C                   /* struct Zero: x, y, vx, vy (24.8) */
 #define ZERO_HP 0x8C                  /* hitbox.hp */
 
@@ -71,7 +72,10 @@ void loc_format(const struct Location *l, char *out, size_t n) {
 	         l->x, l->y, l->camX, l->camY);
 }
 
+#define MISSIONS 17   /* 0 (the base) to 16: the game's stage tables end there */
+const char *loc_error = "";
 int loc_parse(const char *s, struct Location *l) {
+	loc_error = "not a bookmark (mmz:m<mission> ... or mmz:base)";
 	memset(l, 0, sizeof *l);
 	l->mission = -1;
 	l->x = l->y = l->camX = l->camY = -1;
@@ -99,7 +103,8 @@ int loc_parse(const char *s, struct Location *l) {
 		else if (!strcmp(key, "cy")) l->camY = v;
 		/* unknown keys: later additions, ignored */
 	}
-	return l->mission >= 0 && l->mission < 18;
+	if (l->mission >= MISSIONS) { loc_error = "no such mission (they are 1 to 16)"; return 0; }
+	return l->mission >= 0;
 }
 
 /* ------------------------------------------------------------------ warp */
@@ -198,7 +203,9 @@ void cheats_frame(void) {
 	   a boss is beaten) */
 	if (cheat_invincible) { if (!(RD8(ADDR_HITBOXES) & 1)) setFlag = 1; RD8(ADDR_HITBOXES) |= 1; }
 	else if (setFlag) { RD8(ADDR_HITBOXES) &= ~1; setFlag = 0; }
-	if (cheat_no_enemies && view_gameplay) RD8(ADDR_HITBOXES + 1) |= 2;
+	/* (mission 4: not before its machine's fight starts, step 2: beaten earlier, the
+	   stage ends as lost, on the CONTINUE screen) */
+	if (cheat_no_enemies && view_gameplay && !(RD16(ADDR_STAGE) == 4 && RD8(ADDR_STAGE_STEP) < 2)) RD8(ADDR_HITBOXES + 1) |= 2;
 	/* infinite life: Zero's life kept at the most it has been since the
 	   cheat went on (a pickup that raises it raises the mark) */
 	static int top = -1;
@@ -216,7 +223,7 @@ void cheats_frame(void) {
    above, his head), as the warp needs; 0 if not */
 int teleport_safe(int x, int y) {
 	int c = view_cell(x, y), up = view_cell(x, y - 16);
-	return c >= 0 && (c & 8) && !(c & 4) && up >= 0 && !(up & 4);
+	return c > 0 && up > 0;
 }
 int teleport_to(int x, int y) {
 	u32 z = zero_addr();
@@ -230,39 +237,22 @@ int teleport_to(int x, int y) {
 
 /* ---------------------------------------------------- debug options */
 
-struct DbgOpts dbgo = { .fillOnly = -1 };
+struct DbgOpts dbgo;
 
 static int env_on(const char *n) { return getenv(n) != NULL; }
 void dbg_init_env(void) {
-	const char *e;
-	dbgo.noCrop = env_on("MMZ_NOCROP");
-	dbgo.noShown = env_on("MMZ_NOSHOWN");
-	dbgo.hideUnshown = env_on("MMZ_HIDEUNSHOWN");
-	dbgo.fillHide = env_on("MMZ_FILLHIDE");
-	dbgo.fillOnly = (e = getenv("MMZ_FILLONLY")) ? atoi(e) : -1;
 	dbgo.logView = env_on("VIEWDEBUG");
-	dbgo.logCrop = env_on("CROPDEBUG");
-	dbgo.logChunk = (e = getenv("CHUNKDEBUG")) ? (e[0] == '2' ? 2 : 1) : 0;
-	dbgo.logFit = env_on("FITDEBUG");
-	dbgo.logFill = env_on("MMZ_FILLDEBUG");
-	dbgo.logFillMap = env_on("MMZ_FILLMAP");
-	dbgo.logOwMap = env_on("MMZ_OWMAP");
-	dbgo.logShown = (e = getenv("SHOWNDEBUG")) ? (e[0] == 'L' ? 'L' : 1) : 0;
 	dbgo.logFx = env_on("FXDEBUG");
 	dbgo.logSprite = env_on("SPRITEDEBUG");
 	dbgo.logLag = env_on("LAGDEBUG");
 	dbgo.logSkip = env_on("SKIPDEBUG");
 	dbgo.logEffects = env_on("EFFECTSDEBUG");
 }
-void dbg_changed(void) { dbgo.gen++; }
 
 int dbg_describe(char *out, int n) {
 	struct { const char *name; int on; } t[] = {
-		{ "no-crop", dbgo.noCrop }, { "no-shown-map", dbgo.noShown }, { "hide-unshown", dbgo.hideUnshown },
-		{ "fill-hidden", dbgo.fillHide }, { "fill-only-bg", dbgo.fillOnly >= 0 },
-		{ "ov-shown", dbgo.ovShown }, { "ov-fill", dbgo.ovFill }, { "ov-chunks", dbgo.ovChunk }, { "ov-crop", dbgo.ovCrop }, { "ov-grid", dbgo.ovGrid },
-		{ "log-view", dbgo.logView }, { "log-crop", dbgo.logCrop }, { "log-chunks", dbgo.logChunk }, { "log-fit", dbgo.logFit },
-		{ "log-fill", dbgo.logFill }, { "log-fillmap", dbgo.logFillMap }, { "log-owmap", dbgo.logOwMap }, { "log-shown", dbgo.logShown },
+		{ "ov-chunks", dbgo.ovChunk }, { "ov-crop", dbgo.ovCrop }, { "ov-grid", dbgo.ovGrid },
+		{ "log-view", dbgo.logView },
 		{ "log-fx", dbgo.logFx }, { "log-sprites", dbgo.logSprite }, { "log-lag", dbgo.logLag }, { "log-skip", dbgo.logSkip }, { "log-effects", dbgo.logEffects },
 		{ "invincible", cheat_invincible }, { "no-enemies", cheat_no_enemies }, { "infinite-life", dbgo.infLife },
 	};
@@ -270,7 +260,6 @@ int dbg_describe(char *out, int n) {
 	out[0] = 0;
 	for (size_t i = 0; i < sizeof t / sizeof t[0] && k < n - 1; i++)
 		if (t[i].on) k += snprintf(out + k, n - k, "%s%s", k ? " " : "", t[i].name);
-	if (dbgo.fillOnly >= 0 && k < n - 1) k += snprintf(out + k, n - k, " (bg %d)", dbgo.fillOnly);
 	return k < n ? k : n - 1;
 }
 
@@ -310,7 +299,7 @@ void bookmarks_load(void) {
 		char *bm = strstr(line, "mmz:");
 		if (!bm) continue;
 		struct Bookmark *k = &bookmarks[bookmarkCount++];
-		if (tab && tab < bm) { *tab = 0; snprintf(k->name, sizeof k->name, "%s", line); }
+		if (tab && tab < bm) { *tab = 0; snprintf(k->name, sizeof k->name, "%.63s", line); }
 		else snprintf(k->name, sizeof k->name, "%d", bookmarkCount);
 		snprintf(k->text, sizeof k->text, "%s", bm);
 	}

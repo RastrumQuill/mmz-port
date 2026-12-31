@@ -78,12 +78,10 @@ game finished no frames, with the game's state.
   default, and the environment variables below still set them at start):
   Cheats (invincible, no enemies, infinite life; route `cheat
   invincible|noenemies|inflife 1`); Teleport (mission + checkpoint list,
-  click the game to place Zero or type a point, allowed only on open
-  cells Zero can reach in the shown map; route `teleport X Y`; reload
-  bookmarks.txt); Wide view (no crop, no shown map, hide never-shown art,
-  gap fill mode, hide fill / fill only one BG, fit rooms, HUD at edges:
-  live, no restart); Overlays (shown map, gap fill, chunk sources, crop
-  rectangle, 16px grid); Logging (the `*DEBUG` stderr logs); Checks (view
+  click the game to place Zero or type a point, allowed only in the
+  room the view draws; route `teleport X Y`; reload bookmarks.txt); Wide
+  view (the GBA screen's part from the level data too, zoom in to small
+  rooms, HUD at edges); Overlays (room extent, chunk sources, 16px grid); Logging (the `*DEBUG` stderr logs); Checks (view
   check / probe / chunks on the spot: summary shown, pictures in `debug/`
   next to the program). Reports (F12 / F9) list the options that are on.
 * Bookmarks: F5 saves the place you are at to `bookmarks.txt` (next to
@@ -93,7 +91,8 @@ game finished no frames, with the game's state.
   one line: `mmz:m9 a4 v1 cp0 x7164 y767 cx7164 cy720` = mission (as
   picked at the base), area, area variant, checkpoint reached, Zero x/y,
   camera centre x/y, in pixels (only `m` is needed; leaving out `x`/`y`
-  starts at the checkpoint).
+  starts at the checkpoint). The missions are 1 to 16; any other number is
+  refused with a message.
 * Warp (Go, `--warp "mmz:..."`, route `warp mmz:...`): the game is started
   again and plays its own way there, fast-forwarded: through the title and
   menus (Start / A), the mission is forced once the game picks one (the
@@ -112,7 +111,8 @@ game finished no frames, with the game's state.
   Pause at frame N (also `--pause-at N`), Invincible (gHitboxes.flags bit
   0: Zero's side cannot be hurt, as the game sets it for its scenes), No
   enemies (gHitboxes.killMask bit 1, as when a boss is beaten: every enemy
-  dies; bosses too, which may end the mission).
+  dies; bosses too, which may end the mission. In mission 4 it starts with
+  the machine's fight: the machine beaten earlier loses the mission).
 * Speed: pause, frame step, fast-forward, and the timing calibration.
 * Layers: show or hide each background and the sprites.
 * Mission warp: with Force on, any mission picked at the base loads the
@@ -168,7 +168,7 @@ construction. What is outside the GBA screen cannot be checked this way.
 
 **Off-screen checks (wide view).** viewcheck only sees the part of the
 wide view where the GBA screen is; a wrong room or graphics set further out
-(issue #9: a test room under the train's floor) is invisible to it. Three
+is invisible to it. Three
 tools cover the rest:
 
 * `viewprobe [PREFIX]` (route; headless): ground truth for the whole view
@@ -181,121 +181,53 @@ tools cover the rest:
   streamed, graphics sets loaded) the GBA picture is compared with what the
   view drew there. Only stage layers count (backgrounds behind scroll at
   their own speed), not HUD or sprite pixels on either side, not pixels the
-  GBA changed in its last 6 frames, and not the gap fill (the GBA has
-  nothing there by design). Pixels the camera never shows in play (the
-  shown map below) are counted apart: a difference there is expected.
+  GBA changed in its last 6 frames, and not what goes on past the room's
+  edges (the GBA has nothing there). Pixels outside the room are counted
+  apart: a difference there is expected.
   Prints a line per probe (FLAG at `MMZ_PROBE_PCT`, default 0.5 percent)
   and a total; with PREFIX, PREFIX_N.png for flagged probes (the GBA's
-  picture, the view's part, the differences: red, blue where never shown,
-  green the fill, grey left out) and PREFIX_map.png (the view, red where it
-  differs, blue where it differs but is never shown, dark where not
+  picture, the view's part, the differences: red, blue outside the room,
+  green past its edges, grey left out) and PREFIX_map.png (the view, red where it
+  differs, blue where it differs outside the room, dark where not
   compared). The camera is put back afterwards, but enemies saw it move:
   end the route after it (or warp).
-* `viewchunks` (route): cheap checks from what the view worked out, per
-  chunk with something in a stage layer: drawn from video memory off the
-  GBA screen with sets that are not loaded (wrong-set), drawn outside the
-  area's rectangle (outside-area), not drawable (undrawable: sets 14/15
-  pointing at nothing, another area's chunk), and counts of the normal
-  cases (copy: drawn from a copy with its own sets; off-own: under the GBA
-  screen, its part off it drawn with its own sets; hidden: never shown).
-  `CHUNKDEBUG=2` (with `VIEWDEBUG=1`) adds each chunk's level, whether the
-  camera's chunk reaches it and its area byte to the chunk dump.
+* `viewchunks` (route): per chunk the view covers, whether it is in the
+  room and where its graphics come from (src -1: not drawn, 0: video memory,
+  1 and up: its own sets decoded from the ROM), with its set pair, level and
+  layers, and a line of totals.
 * `port/tools/viewsweep.py [--jobs N] [--out DIR] [--only m7cp0,base]`
-  runs both at every place a warp reaches (the base, missions 1-17,
-  checkpoints 0-3, `--view x3`) and lists what is flagged.
+  runs both at every place a warp reaches (the base, missions 1-16,
+  checkpoints 0-3, `--view x3`) and lists what is flagged. A run that
+  fails (no ROM: give `--rom` or `MMZ_ROM`) is shown with the program's
+  message, and the exit code is 1.
 
-**What the camera can show (the shown map).** The level data has rooms the
-camera never goes to although the chunk levels let it (the room under the
-train's floor). The camera follows Zero, so view.c floods the area's
-metatiles from where Zero is through the ones the collision lets him
-through (the objects' solid blocks, doors, left out), and marks the GBA
-screen the camera would show for each (16-24 pixels above him, pulled back
-from level steps, not moving in level-15 chunks), plus every screen the
-camera really showed. Stage-layer tiles outside it are not drawn (the gap
-fill or what is behind shows, else black). A chunk under the GBA screen is
-drawn with what is loaded on the screen, but its part off the screen with
-its own graphics sets (never with the wrong ones; not drawable: nothing).
-`MMZ_NOSHOWN=1` turns the shown map off; `SHOWNDEBUG=1` (`L`: from the
-area's left) prints the flood around Zero.
+**What the wide view draws** (`view.c`, `docs/renderer.md`):
+* *The room.* The chunks (240x160 blocks) of the area the game's camera can
+  scroll to from where it is, and the walls next to them. Two big parts that
+  touch (a corridor and its hall) are one room; a small part (a boss's or a
+  door's room) is its own. It changes only through a door or by a cut, never
+  while you walk.
+* *Each chunk's own look.* The GBA sets the layers' scroll, priority,
+  blending, graphics and colours for one chunk at a time, the one under its
+  screen. The view draws every chunk with its own, so nothing changes when
+  the GBA screen gets there.
+* *Past the edges.* No level is made up there. The ground's main colour goes
+  on below the room and a plain sky above it; elsewhere the edge ends in a
+  short fade to black.
+* *One zoom per area (`fit_rooms`, default 1).* Where an area's rooms are
+  smaller than the view asked for, the view zooms in until they fill about
+  80% of it (or to the height set for the level: "Zoom in this level" in the
+  settings, `area_zoom_N`); a small room is shown as big as fits, a room of one
+  GBA screen as the GBA's picture. The zoom changes only when you go through
+  a door, over 24 frames. `fit_rooms = 0`: always the size asked for.
 
-**Crop to what the camera can show (`crop_unreachable`, default 1).** Where
-the shown map around the GBA screen is shorter (or narrower) than the view
-(mission 1's start: one screen high; the dark band under mission 9's sand),
-the view is not filled there but cut: view.c takes the rows of the shown
-map, contiguous with the GBA screen's, that have a shown metatile within
-half the view's width around it (at least the GBA screen's width, so a drop
-further along opens only as Zero gets near), then the contiguous columns
-within half its height, inside the area's content. The view is kept inside
-that region, and when the region is smaller the view shrinks to it at the
-window's shape (main.c then scales it up to the window like the cutscenes;
-the other side is cropped), never below the GBA screen. The region is eased
-(12% a frame) and the size again by the fit (15% a frame), so it grows and
-shrinks smoothly as Zero walks. Only the view's position and size change:
-the game, its camera and the GBA-visible pixels do not. It is a rectangle:
-where one side of the view reaches lower than the other (mission 1 past the
-purple door), the unreachable part beside it still shows the fill / black.
-`MMZ_NOCROP=1` turns it off, `CROPDEBUG=1` prints the region per frame;
-headless routes apply the fit as the window does (`fit_one_screen_rooms`; shots
-then have the shrunk size); `MMZ_HEADLESS_NOFIT=1` keeps the size asked for.
+Only the picture changes: the game and its camera do not. Headless routes
+zoom as the window does (shots then have that size);
+`MMZ_HEADLESS_NOFIT=1` keeps the size asked for.
 
-**Gap fill (`fill_gaps`).** Note: the native renderer (view.c, chunk
-drawing) does not read fills.bin; `fill_patch_reload` is a no-op and
-unfilled view is black whatever `fill_gaps` says. The text below describes
-the old renderer. The native view fills by placing/fitting the view so it
-shows as little unfilled area as possible (`place_view`, `fit_target`).
-
-Old renderer: Everything the wide view shows that the area
-does not (below, above and beside the level, and cells the shown map hides)
-is filled by overlapping-model wave function collapse over 8x8 tiles
-(view.c, "tile fill"). A token is one 8x8 tilemap entry (tile, flips,
-palette) plus its graphics class; only tokens this area's camera showed are
-used. Patterns are NxN windows of real cells per layer with frequency
-weights (no rotations, no invented flips). Placements must agree on their
-N-1 overlap; real cells next to the gap constrain the placements over them.
-Cells collapse lowest entropy first with bitset propagation and a
-deterministic seed per area. On a contradiction it retries with new derived
-seeds, then re-solves a growing square around the cell, and only last copies
-the nearest real NxN block. N=5 is used where it works; N=3 where there are
-too few 5x5 patterns or over 1% of placements fail. Region rules:
-- The sample is extended periodically at the level's edges, so below the
-  floor continues downward and beside it continues sideways.
-- Nothing real above a cell of an outdoor layer: sky (empty). Open edges
-  stay empty.
-- A front layer never fills over content a back layer shows.
-- The backdrop and level layers are filled separately.
-
-**The fill never runs during play.** `mmz --gen-fills [JOBS]` works it out
-offline for every place (headless children, JOBS at a time, about 25 min on
-4 cores) into fills.bin next to mmz.ini (or `MMZ_FILLS`). `make port` does
-this when baserom.gba is present (`make -C port fills`; again only when
-view.c or the ROM changes). A release build has no fills.bin: on first
-launch it runs the generator once with your ROM, showing progress in the
-window title, before play starts. The game then only loads the file. The
-file is stamped with its format (MMZFILL8) and the ROM's CRC; if it is
-missing, stale or lacks an area, that gap is drawn black and a line is
-logged.
-
-Only graphics sets of the cell's own class are used, loaded into separate
-fill VRAM slots so the level's drawability does not change. Fill is drawing
-only: no collision, and the layer matching never sees it, so GBA-visible
-pixels are unchanged. `fill_gaps = 0` is black, `1` the tile WFC, `2` the old
-column repeat (cheap, made at runtime) and `3` the older pair-adjacency WFC
-(for comparison, with `MMZ_FILLGEN=1`). Debugging: `MMZ_FILLGEN=1` solves
-missing areas while playing (development only), `MMZ_WFCN=3|5` forces N,
-`MMZ_FILLDEBUG=1` prints timing and contradictions, `MMZ_FILLMAP=1` and
-`MMZ_OWMAP=1` print ascii maps.
-
-fills.bin holds ROM-derived tile entries: it is never committed and never
-put in a release zip.
-
-Limits:
-- The fill is plausible texture, not design. Large uniform layers continue
-  as flat areas; slopes beside a level repeat with their period.
-- Some busy layers (mission 5) need many copied blocks; they show seams.
-- Generating takes about 25 minutes once; layers with many patterns take
-  up to 3 minutes each.
-- Filled ground may look walkable, but it is not.
-- Black stays outside a layer's bounds.
+Older versions had `fill_gaps`, `crop_unreachable` and `--gen-fills`
+(fills.bin). They are gone; the old lines in `mmz.ini` are ignored and
+fills.bin can be deleted.
 
 **Testing.** `mmz --skip-intro` fast-forwards through the title, menus and
 cutscenes (pressing Start / A) to the first moment of play.
@@ -318,7 +250,8 @@ push is built, and pushing a tag `v*` publishes a release with both zips.
 |---|---|
 | `hw.c` | the clock, interrupts, timed DMA, timers |
 | `tasks.c` | the game's cooperative tasks, on native stacks (fibers on Windows) |
-| `ppu.c` | the picture: backgrounds, sprites, windows, effects |
+| `ppu.c` | the GBA's picture: backgrounds, sprites, windows, effects |
+| `view.c`, `layerfx.h`, `sprites.c` | the wide view (`docs/renderer.md`): the level from the game's data, what each stage layer handler does, the sprites around the GBA screen |
 | `audio.c` | the Direct Sound FIFOs the game's mixer feeds |
 | `settings.c` | `mmz.ini` |
 | `input.c` | keyboard and controllers (hot-plugging, bindings, hotkeys) |

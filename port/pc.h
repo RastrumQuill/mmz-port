@@ -21,8 +21,10 @@ void ppu_affine_written(u32 o);
 
 /* sprites.c: sprites beyond the GBA screen, for the zoomed-out view */
 /* a sprite piece of the wide view (sprites.c): x, y from the GBA screen's
-   top-left (its renderer's screen); wx, wy the same in world pixels */
-struct ExtSprite { int x, y; u16 a0, a1, a2; int wx, wy; };
+   top-left (its renderer's screen); wx, wy the same in world pixels; sections:
+   where its object's graphics are loaded (view_obj_sections) */
+struct ExtSprite { int x, y; u16 a0, a1, a2; int wx, wy, sections; };
+int view_obj_sections(u32 node);   /* view.c */
 extern const struct ExtSprite *view_sprites;
 extern int view_sprite_count;                     /* -1: not made (OAM is used) */
 void sprites_commit(void);

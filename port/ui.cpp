@@ -26,31 +26,6 @@ extern "C" {
 #include "report.h"
 #include "debug.h"
 
-extern "C" {
-int fills_ok(void);
-void fill_gen_start(void);
-void fill_patch_reload(void);
-extern volatile int fillGenDone, fillGenTotal, fillGenState;
-}
-/* with the WFC fill picked and no fills.bin for this ROM: say so, offer to make it */
-static void fill_status(void) {
-	static int lastState = 0;
-	if (fillGenState == 2 && lastState != 2) { fill_patch_reload(); dbg_changed(); }
-	lastState = fillGenState;
-	if (settings.fillGaps != 1) return;
-	if (fillGenState == 1) {
-		char b[64]; snprintf(b, sizeof b, "Making fill data: %d/%d places", fillGenDone, fillGenTotal);
-		ImGui::ProgressBar(fillGenTotal ? (float)fillGenDone / fillGenTotal : 0.f, ImVec2(-1, 0), b);
-		return;
-	}
-	if (fillGenState == 2) { ImGui::TextDisabled("Fill data made."); return; }
-	if (fills_ok()) return;
-	ImGui::TextColored(ImVec4(1, .8f, .3f, 1), fillGenState == 3 ? "Making fill data failed (see the log)" : "Fill data not made yet");
-	ImGui::SameLine();
-	if (ImGui::Button("Make it now (~25 min, uses 4 cores)")) fill_gen_start();
-	if (ImGui::IsItemHovered()) ImGui::SetTooltip("Works fills.bin out in the background (you can keep playing).\nOr run: mmz --gen-fills");
-}
-
 }
 
 extern "C" int view_zoom_area, view_zoom_auto;
@@ -413,8 +388,8 @@ static void settings_window() {
 		}
 		if (ImGui::Checkbox("HUD at the screen's edges", &he)) settings.hudEdges = he;
 		bool fr = settings.fitRooms;
-		if (ImGui::Checkbox("One-screen rooms: GBA picture", &fr)) settings.fitRooms = fr;
-		if (ImGui::IsItemHovered()) ImGui::SetTooltip("A rectangular room smaller than the view: the view zooms in to fill the screen with it\n(smoothly, when you enter it) instead of showing black around it.");
+		if (ImGui::Checkbox("Zoom in where the rooms are smaller than the view", &fr)) settings.fitRooms = fr;
+		if (ImGui::IsItemHovered()) ImGui::SetTooltip("An area whose rooms are smaller than the view: the view zooms in until they fill it\n(one zoom for the area; it changes only through doors). Off: always the size asked for.");
 		bool is = settings.integerScale, sm = settings.smooth;
 		if (ImGui::Checkbox("Whole-number scaling only", &is)) settings.integerScale = is;
 		if (ImGui::Checkbox("Smooth (filtered) pixels", &sm)) settings.smooth = sm;
@@ -498,16 +473,16 @@ static void settings_window() {
 
 static const char *const kMissionNames[] = {
 	"0", "1: Opening (Disposal Center escape)", "2", "3", "4", "5", "6", "7", "8", "9",
-	"10", "11", "12", "13", "14", "15", "16: Neo Arcadia Core", "17",
+	"10", "11", "12", "13", "14", "15", "16: Neo Arcadia Core",
 };
 
 static void tip(const char *t) {
 	if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", t);
 }
-static bool opt(const char *label, int *v, const char *t, bool view = false) {
+static bool opt(const char *label, int *v, const char *t) {
 	bool b = *v != 0;
 	bool ch = ImGui::Checkbox(label, &b);
-	if (ch) { *v = b; if (view) dbg_changed(); }
+	if (ch) *v = b;
 	tip(t);
 	return ch;
 }
@@ -574,7 +549,7 @@ static void debug_options() {
 		ImGui::BeginDisabled(!safe);
 		if (ImGui::Button("Move Zero")) teleport_to(tx, ty);
 		ImGui::EndDisabled();
-		tip("Moves Zero to that point; only open, reached cells of the shown map are allowed.");
+		tip("Moves Zero to that point; only places in the room the view draws are allowed.");
 		ImGui::SameLine();
 		if (ImGui::SmallButton("Here")) { struct Location l; loc_now(&l); tx = l.x; ty = l.y; }
 		tip("Fills in Zero's position now.");
@@ -586,20 +561,21 @@ static void debug_options() {
 		{ bool no = view_native_only; if (ImGui::Checkbox("Native GBA rect", &no)) view_native_only = no; }
 		tip("Draw the GBA screen's part from the game state too, not the GBA picture (what viewcheck compares).");
 		bool fr = settings.fitRooms, he = settings.hudEdges;
-		if (ImGui::Checkbox("One-screen rooms: GBA picture", &fr)) { settings.fitRooms = fr; dbg_changed(); }
-		tip("The setting: zoom the view in to fit rooms smaller than it.");
+		if (ImGui::Checkbox("Zoom in to small rooms", &fr)) settings.fitRooms = fr;
+		tip("The setting: zoom in where an area's rooms are smaller than the view.");
 		ImGui::SameLine();
 		if (ImGui::Checkbox("HUD at edges", &he)) settings.hudEdges = he;
 		tip("The setting: the HUD at the screen's edges, not the GBA screen's.");
 	}
 	if (header("Overlays")) {
-		opt("Room extent", &dbgo.ovCrop, "Outline the room the view draws (outside it: black).");
+		opt("Room extent", &dbgo.ovCrop, "Outline the box of the room the view draws.");
+		ImGui::SameLine();
+		opt("Chunk sources", &dbgo.ovChunk, "Where each chunk's graphics come from: video memory, or its own sets decoded from the ROM (copy).");
 		ImGui::SameLine();
 		opt("Cell grid", &dbgo.ovGrid, "A 16-pixel metatile grid.");
 	}
 	if (header("Logging (stderr / mmz.log)")) {
 		opt("View", &dbgo.logView, "Each frame: camera, layer, stage and area numbers (VIEWDEBUG).");
-		ImGui::SameLine(); opt("Fit", &dbgo.logFit, "Every 5 s: the fitted view size (FITDEBUG).");
 		opt("Line effects", &dbgo.logFx, "Per-line effects the view replays (FXDEBUG).");
 		ImGui::SameLine(); opt("Sprites", &dbgo.logSprite, "Each sprite draw routine, once (SPRITEDEBUG).");
 		ImGui::SameLine(); opt("Lag", &dbgo.logLag, "Routes: game frames per line (LAGDEBUG).");
@@ -1057,27 +1033,12 @@ static void debug_overlays() {
 	    !screen_to_world(sGameDst.x + sGameDst.w - 1, sGameDst.y + sGameDst.h - 1, &wx1, &wy1)) return;
 	dl->PushClipRect(ImVec2(sGameDst.x, sGameDst.y), ImVec2(sGameDst.x + sGameDst.w, sGameDst.y + sGameDst.h));
 	float sx, sy, ex, ey;
-	if (dbgo.ovShown || dbgo.ovGrid)
+	if (dbgo.ovGrid)
 		for (int y = wy0 & ~15; y <= wy1; y += 16)
 			for (int x = wx0 & ~15; x <= wx1; x += 16) {
 				world_to_screen(x, y, &sx, &sy); world_to_screen(x + 16, y + 16, &ex, &ey);
-				if (dbgo.ovShown) {
-					int c = view_cell(x, y);
-					if (c >= 0) {
-						ImU32 col = c & 1 ? IM_COL32(0, 255, 0, 45) : c & 2 ? IM_COL32(255, 220, 0, 55) : IM_COL32(255, 0, 0, 60);
-						dl->AddRectFilled(ImVec2(sx, sy), ImVec2(ex, ey), col);
-						if (c & 8) dl->AddCircleFilled(ImVec2((sx + ex) / 2, (sy + ey) / 2), 1.5f, IM_COL32(255, 255, 255, 160));
-					}
-				}
-				if (dbgo.ovGrid) dl->AddRect(ImVec2(sx, sy), ImVec2(ex + 1, ey + 1), IM_COL32(255, 255, 255, 40));
+				dl->AddRect(ImVec2(sx, sy), ImVec2(ex + 1, ey + 1), IM_COL32(255, 255, 255, 40));
 			}
-	if (dbgo.ovFill && view_active && view_layers && sGameTexW == view_w && sGameTexH == view_h) {
-		float kx = sGameDst.w / (float)view_w, ky = sGameDst.h / (float)view_h;
-		for (int y = 0; y < view_h; y += 4)
-			for (int x = 0; x < view_w; x += 4)
-				if (view_layers[(size_t)y * view_w + x] & 8)
-					dl->AddRectFilled(ImVec2(sGameDst.x + x * kx, sGameDst.y + y * ky), ImVec2(sGameDst.x + (x + 4) * kx, sGameDst.y + (y + 4) * ky), IM_COL32(255, 0, 255, 70));
-	}
 	if (dbgo.ovChunk)
 		for (int cy = wy0 / 160; cy <= wy1 / 160; cy++)
 			for (int cx = wx0 / 240; cx <= wx1 / 240; cx++) {
@@ -1106,7 +1067,7 @@ static void debug_overlays() {
 	dl->PopClipRect();
 }
 
-static bool overlays_on() { return dbgo.ovShown || dbgo.ovFill || dbgo.ovChunk || dbgo.ovCrop || dbgo.ovGrid || (sPlaceMode && sShowDebug); }
+static bool overlays_on() { return dbgo.ovChunk || dbgo.ovCrop || dbgo.ovGrid || (sPlaceMode && sShowDebug); }
 
 static void overlay(bool toastOn) {
 	ImDrawList *dl = ImGui::GetForegroundDrawList();

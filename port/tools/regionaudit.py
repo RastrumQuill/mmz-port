@@ -129,9 +129,13 @@ def load_names(src):
     return names
 
 
+MERGE_MIN = 3   # as view.c's
+
+
 def room_components(rom, D, ar):
-    """chunk -> room index (components joined by layer map level steps <= 1); level 15 -> the list of
-    rooms next to it (drawn as their edge), or -1"""
+    """chunk -> room index, as view.c draws them: pieces (chunks joined by layer map level steps <= 1), those of
+    MERGE_MIN chunks or more that touch being one room; level 15 -> the list of rooms next to it (drawn as their
+    edge), or -1"""
     L, T = D['left'], D['top']
     lvl = {}
     for (c, r), cell in D['cells'].items():
@@ -153,6 +157,20 @@ def room_components(rom, D, ar):
                 if nb in lvl and nb not in comp and lvl[nb] != 15 and abs(lvl[nb] - lvl[p]) <= 1:
                     comp[nb] = n; q.append(nb)
         n += 1
+    size = [0] * n
+    for i in comp.values():
+        if i >= 0: size[i] += 1
+    room = list(range(n))   # piece -> the lowest piece of its room
+    def root(i):
+        while room[i] != i: i = room[i]
+        return i
+    for (c, r), i in comp.items():
+        for nb in ((c + 1, r), (c, r + 1)):
+            j = comp.get(nb, -1)
+            if i >= 0 and j >= 0 and size[i] >= MERGE_MIN and size[j] >= MERGE_MIN:
+                a, b = sorted((root(i), root(j))); room[b] = a
+    for k, i in comp.items():
+        if i >= 0: comp[k] = root(i)
     # level-15 chunks: the edge of every room next to them (a wall between two rooms is drawn with either)
     edge = {}
     for k in comp:

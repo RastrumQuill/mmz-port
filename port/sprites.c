@@ -63,6 +63,7 @@ static int pure_callback(u32 fn) {
 #define IWRAM_SIZE 0x8000
 static u8 *ramSave;
 
+static int taskSections;   /* of the task being drawn: view_obj_sections */
 static void add(int x, int y, u32 e) {
 	struct ExtSprite *s;
 	if (counts[building] >= MAX_EXT) return;
@@ -75,6 +76,7 @@ static void add(int x, int y, u32 e) {
 	s->a2 = peek16(e + 4);
 	s->wx = sprites_ctx_left + x;
 	s->wy = sprites_ctx_top + y;
+	s->sections = taskSections;
 }
 
 /* The entries written since `from`, with positions relative to cell
@@ -103,6 +105,7 @@ static void collect(u32 from, int cx, int cy, int once) {
 }
 
 static void call_task(u32 node, u32 pivot) {
+	taskSections = view_obj_sections(node);
 	cpu.r[0] = node;
 	cpu.r[1] = pivot;
 	cpu.r[14] = LIFT_RETURN_MAGIC;
@@ -139,8 +142,11 @@ static void run_cell_pass(u32 r, u32 pivot, int cx, int cy) {
 	u32 sp = cpu.r[13];
 	for (int i = 0; i < 4; i++)
 		for (u32 node = lift_read32(r + i * 4); node; node = lift_read32(node))
-			if (pure_callback(lift_read32(node + 4))) call_task(node, pivot);
-	collect(OAM_BUF, cx, cy, 0);
+			if (pure_callback(lift_read32(node + 4))) {
+				u32 e = peek32(OAM_PTR);
+				call_task(node, pivot);
+				collect(e, cx, cy, 0);
+			}
 	/* the game's RAM as it was before the pass (the stack below sp too: the
 	   pivot lives there) */
 	memcpy((void *)(uintptr_t)0x02000000, ramSave, EWRAM_SIZE);

@@ -30244,7 +30244,7 @@ L_0800E30A:;
     LIFT_CYC(2);
     cpu.r[0] = R32(cpu.r[1]);
     LIFT_CYC(1);
-    cpu.r[5] = ADDS(cpu.r[5], LIFT_IMM(SPAWN_RANGE_X, 0xC));
+    cpu.r[5] = ADDS(cpu.r[5], LIFT_IMM(SPAWN_RANGE_X_RIGHT, 0xC));
     LIFT_CYC(1);
     W32(cpu.r[13] + 0xC, cpu.r[5]);
     LIFT_CYC(1);

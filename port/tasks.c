@@ -45,7 +45,6 @@ static void *deadStack;   /* stack of a task that ended; freed from the schedule
 static u32 startPc, startSp;
 static u32 resumeSp;      /* the stack pointer the scheduler gives a resumed task */
 
-static void push(u32 v) { cpu.r[13] -= 4; lift_write32(cpu.r[13], v); }
 static u32 pop(void) { u32 v = lift_read32(cpu.r[13]); cpu.r[13] += 4; return v; }
 
 /* the pushes and pops of the original */

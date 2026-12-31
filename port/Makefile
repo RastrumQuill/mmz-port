@@ -57,8 +57,8 @@ $(OUT)/lifted/%.o: $(ROOT)/lifted/%.c $(ROOT)/tools/lift/lift.h imm.h | $(OUT)/l
 	$(CC) $(CFLAGS) $(TRACE) -include imm.h -c -o $@ $<
 $(OUT)/src/%.o: $(ROOT)/src/%.c | $(OUT)/src
 	$(CC) $(CFLAGS) $(TRACE) -DPLATFORM_PC -c -o $@ $<
-$(OUT)/pc/%.o: %.c pc.h settings.h input.h ui.h debug.h | $(OUT)/pc
-	$(CC) $(CFLAGS) -Wall -Wno-unused-function -c -o $@ $<
+$(OUT)/pc/%.o: %.c pc.h settings.h input.h ui.h debug.h layerfx.h | $(OUT)/pc
+	$(CC) $(filter-out -w,$(CFLAGS)) -Wall -c -o $@ $<
 $(OUT)/pc/ui.o: ui.cpp ui.h pc.h settings.h input.h debug.h report.h | $(OUT)/pc
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 $(OUT)/imgui/%.o: third_party/imgui/%.cpp | $(OUT)/imgui
@@ -69,17 +69,7 @@ $(OUT)/runtime.o: $(ROOT)/tools/lift/runtime.c $(ROOT)/tools/lift/lift.h | $(OUT
 $(OUT) $(OUT)/lifted $(OUT)/src $(OUT)/pc $(OUT)/imgui:
 	mkdir -p $@
 
-.PHONY: clean dist fills
-# fills: the gap fill (port/view.c) of every area, worked out offline into
-# fills.bin next to the program by mmz --gen-fills. It needs the ROM; the
-# result is ROM-derived, so it is never committed or put in a zip (A9).
-# Without a ROM nothing happens: a release build makes it at first launch.
-JOBS ?= 4
-fills: $(if $(wildcard $(ROOT)/baserom.gba),$(OUT)/fills.bin)
-	$(if $(wildcard $(ROOT)/baserom.gba),,@echo "fills: no baserom.gba, skipped")
-# made again only when the solver (view.c) or the ROM changes
-$(OUT)/fills.bin: view.c $(ROOT)/baserom.gba | $(OUT)/$(EXE)
-	cd $(OUT) && ./$(EXE) --gen-fills $(JOBS) --rom $(ROOT)/baserom.gba
+.PHONY: clean dist
 # dist (with WINDOWS=1): a zip to hand out, without debug information
 dist: $(OUT)/$(EXE)
 	rm -rf $(OUT)/dist && mkdir -p $(OUT)/dist/mmz

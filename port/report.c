@@ -12,7 +12,7 @@
  *                    plays the session again (with the settings in mmz.ini)
  *   save_at_start.sav  the save as it was when the game started
  *   screenshot.bmp   the picture when the report was opened
- *   state/*.bin      EWRAM, IWRAM, I/O, palette, VRAM, OAM at that moment
+ *   state/NAME.bin   EWRAM, IWRAM, I/O, palette, VRAM, OAM at that moment
  *   mmz.ini, mmz.log the settings and the log, with paths cut to file names and personal ini lines left out
  * Then the GitHub "new issue" page opens with the details filled in; the zip
  * is attached by dragging it in (GitHub cannot take files through the link).
@@ -280,7 +280,7 @@ static void *read_file(const char *path, size_t *size) {
 
 static void add_bmp(void) {
 	if (!snap.pixels) return;
-	int w = snap.w, h = snap.h, row = w * 3 + 3 & ~3;
+	int w = snap.w, h = snap.h, row = (w * 3 + 3) & ~3;
 	size_t size = 54 + (size_t)row * h;
 	u8 *b = calloc(1, size);
 	if (!b) return;

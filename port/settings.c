@@ -136,8 +136,6 @@ void settings_defaults(void) {
 	settings.viewHeight = 240;
 	settings.hudEdges = 1;
 	settings.fitRooms = 1;
-	settings.fillGaps = 0;   /* off: fills.bin takes ~25 min to make (Settings has a button) */
-	settings.cropUnreach = 1;
 	settings.cpuSpeed = 400;   /* no slowdown where the GBA ran out of time */
 	for (int i = 0; i < 10; i++) settings.keys[i] = SDL_GetScancodeFromName(kDefaultKeys[i]);
 	settings.keys[BIND_QUICK] = SDL_SCANCODE_F9;
@@ -180,9 +178,7 @@ static void apply(const char *key, const char *value) {
 	else if (!strcmp(key, "view_window_height")) settings.viewHeight = atoi(value);
 	else if (!strcmp(key, "hud_edges")) settings.hudEdges = atoi(value);
 	else if (!strncmp(key, "area_zoom_", 10)) { int n = atoi(key + 10), v = atoi(value); if (n >= 0 && n < 16) settings.areaZoom[n] = v < 160 ? 0 : v > 1440 ? 1440 : v; }
-	else if (!strcmp(key, "fit_rooms")) settings.fitRooms = atoi(value);   /* (the older fit_small_rooms and fit_one_screen_rooms are ignored) */
-	else if (!strcmp(key, "crop_unreachable")) settings.cropUnreach = atoi(value);
-	else if (!strcmp(key, "fill_gaps")) settings.fillGaps = atoi(value);
+	else if (!strcmp(key, "fit_rooms")) settings.fitRooms = atoi(value);   /* (older keys are ignored: fit_small_rooms, fit_one_screen_rooms, crop_unreachable, fill_gaps) */
 	else if (!strcmp(key, "cpu_speed")) settings.cpuSpeed = atoi(value);
 	else if (!strcmp(key, "log")) settings.log = atoi(value);
 	else if (!strcmp(key, "report_email")) snprintf(settings.reportEmail, sizeof settings.reportEmail, "%s", value);
@@ -226,7 +222,7 @@ void settings_load(const char *file) {
 	}
 	fclose(f);
 env:
-	/* (testing) MMZ_FIT_ROOMS=0/1 overrides fit_one_screen_rooms (motioncheck runs the window's default) */
+	/* (testing) MMZ_FIT_ROOMS=0/1 overrides fit_rooms (motioncheck runs the window's default) */
 	if (getenv("MMZ_FIT_ROOMS")) settings.fitRooms = atoi(getenv("MMZ_FIT_ROOMS"));
 }
 
@@ -242,10 +238,8 @@ void settings_save(void) {
 	           "# (the window's shape, view_window_height world pixels high)\n");
 	fprintf(f, "view = %s\nview_width = %d\nview_height = %d\nview_window_height = %d\nhud_edges = %d\n",
 	        kViewNames[settings.viewMode], settings.viewW, settings.viewH, settings.viewHeight, settings.hudEdges);
-	fprintf(f, "# 1: zoom in where an area's rooms are smaller than the view (the zoom changes only through doors); 0: always the size asked for. empty parts of areas (fill_gaps): 0 = black, 1 = tile fill learned from the area, 2 = old column repeat\n"
-	           "fit_rooms = %d\nfill_gaps = %d\n", settings.fitRooms, settings.fillGaps);
-	fprintf(f, "# 1: the wide view stops where the GBA camera can never go (from the collision); shorter than the view: zoomed in to fill the window\n"
-	           "crop_unreachable = %d\n", settings.cropUnreach);
+	fprintf(f, "# 1: zoom in where an area's rooms are smaller than the view (the zoom changes only through doors); 0: always the size asked for\n"
+	           "fit_rooms = %d\n", settings.fitRooms);
 	fprintf(f, "# area_zoom_N: the most world pixels from top to bottom in level N (0 or missing: chosen automatically)\n");
 	for (int i = 0; i < 16; i++) if (settings.areaZoom[i]) fprintf(f, "area_zoom_%d = %d\n", i, settings.areaZoom[i]);
 	fprintf(f, "\n# CPU time the game gets per frame, percent of the GBA's (100: the GBA's slowdown)\ncpu_speed = %d\n", settings.cpuSpeed);

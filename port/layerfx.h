@@ -17,6 +17,7 @@ enum {
 	LF_BLEND = 32,    /* bldcnt, bldalpha */
 	LF_FLAGOFF = 64,  /* hidden unless progress byte fb has bit(s) fm */
 	LF_TOP128 = 1024, /* blended in the top 128 lines of its chunks only (the game's window) */
+	LF_LOOPX = 2048,  /* the game keeps the layer's x in [px, px + py) (its own scrolling): the art repeats every py pixels */
 	LF_FADE = 128,    /* blended away once progress byte fb has bit(s) fm (else as bldalpha) */
 };
 struct LayerFx {
@@ -27,7 +28,12 @@ struct LayerFx {
 	s32 px, py;
 	u16 bldcnt, bldalpha;
 	u8 fb, fm;
+	u32 live; signed char liveSh;   /* the layer moves: its y goes on by the s32 at live, >> liveSh (-1: back by it) */
 };
+/* the moving layers of area 5 (gStage.scratch.area5: lift, bobA, bobB) */
+#define AREA5_LIFT 0x02022664u
+#define AREA5_BOB_A 0x0202266Cu
+#define AREA5_BOB_B 0x02022670u
 static const struct LayerFx kUpdateFx[] = {
 	{ 0x08009FD0, LF_HIDE, -1 },
 	{ 0x0800A0A8, LF_BLEND | LF_TOP128, -1, .bldcnt = 0x3F48, .bldalpha = 0x1010 },
@@ -40,7 +46,7 @@ static const struct LayerFx kUpdateFx[] = {
 	{ 0x0800A9C8, LF_SCALE, -1, 0xD0, 0x100, 0x380, 0 },
 	{ 0x0800A9E8, LF_SCALE, 0, 0x100, 0x100, 0, 0 },
 	{ 0x0800AA28, LF_SCALE, -1, 0x100, 0x100, 0, 0 },
-	{ 0x0800AFCC, LF_SCALE, -1, 0x80, 0x80, 0, 0xD8 },
+	{ 0x0800AFCC, LF_SCALE | LF_LOOPX, -1, 0x80, 0x80, 0, 0xD8, .px = 0x1860, .py = 240 },
 	{ 0x0800B058, 0, 3 },
 	{ 0x0800B338, 0, 3 },
 	{ 0x0800B36C, LF_SCALEX | LF_POSADD, -1, .sx = 0x20, .px = 0xC300 },
@@ -52,8 +58,10 @@ static const struct LayerFx kUpdateFx[] = {
 	{ 0x0800BFC4, 0, 2 },
 	{ 0x0800BFF8, 0, 3 },
 	{ 0x0800C078, LF_SCALE, 3, 0x80, 0x100, 0xF0, 0 },
-	{ 0x0800C834, 0, 2 },
+	{ 0x0800C81C, 0, -1, .live = AREA5_BOB_A, .liveSh = -1 },
+	{ 0x0800C834, 0, 2, .live = AREA5_BOB_B, .liveSh = -1 },
 	{ 0x0800C944, 0, 0 },
+	{ 0x0800C990, 0, -1, .live = AREA5_LIFT, .liveSh = 8 },
 	{ 0x0800CA58, 0, 2 },
 	{ 0x0800CA8C, LF_SCALEX | LF_OX, -1, .sx = 0xC0, .ox = 0x3C0 },
 	{ 0x0800CE94, 0, 0 },
@@ -142,4 +150,18 @@ static const struct LayerPal kLayerPal[] = {
 	{ 0x0800D928, { 0x72 }, 1, .fb = 0x0F, .fm = 0x40 },
 	{ 0x0800DB1C, { 0x31, 0x32, 0x33, 0x34, 0x35, 0x36 }, 6 },
 	{ 0x0800DB58, { 0x37, 0x38, 0x39 }, 3 },
+};
+/* chunks of a layer's layout (first..last, by the layout's address) whose art
+   is made for another graphics set pair than some of the places they show at
+   have: the GBA never shows them there, in the wide view they are garbage. They
+   are drawn with the pair they are made for; pair -1: not drawn */
+struct LayerArt { u32 map; u8 first, last; s16 pair; };
+static const struct LayerArt kLayerArt[] = {
+	/* m5: the building over the platform the train leaves from. The layer
+	   goes away with the station; the roof (stage layer) would stay in the sky */
+	{ 0x082968A4, 0x2C, 0x2E, 0x06 },
+	{ 0x082968A4, 0x86, 0x88, 0x06 },
+	{ 0x0829659C, 0x28, 0x28, -1 },
+	/* m5: the sea behind the train, also behind the last cars (other sets) */
+	{ 0x08296BAC, 0x74, 0x76, 0x01 },
 };

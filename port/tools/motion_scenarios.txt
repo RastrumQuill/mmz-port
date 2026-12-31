@@ -15,7 +15,7 @@ watch stage 0x02022B60:2
 watch area 0x0200520C:2
 watch variants 0x02005208:4
 watch checkpoint 0x02022AEC:1
-# static checks: the rooms of each area/variant (chunk -> room, layer map level steps <= 1), keyed by the
+# static checks: the rooms of each area/variant (chunk -> room, as view.c joins them), keyed by the
 # watched area and its variant (2 bits per area)
 regions python3 port/tools/regionaudit.py ${MMZ_ROM:-baserom.gba} --rooms-json
 regionkey "%d:%d" % (area & 0x7F, (variants >> ((area & 0x7F) * 2)) & 3)

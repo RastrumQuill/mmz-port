@@ -6,7 +6,7 @@ to run after the warp, memory to log, view sizes) live in the scenario
 file's config part. What the emulator must provide is the route command
 `shots PREFIX K [ADDR:LEN,...]`: every K frames PREFIX_FRAME.png (the view),
 PREFIX_FRAME.layers.png (red = per-pixel top | second << 4 layer ids, 4 =
-sprites, bit 3 = gap fill; optional) and a PREFIX.tsv line: frame, view
+sprites, bit 3 = drawn past the world's edge; optional) and a PREFIX.tsv line: frame, view
 size, the GBA screen's place in the view (ox oy) and in the world (gx gy),
 camera, player, DISPCNT, each BG's CNT/HOFS/VOFS, the IO registers
 0x00-0x55 (hex) and the watched memory (hex).
@@ -44,7 +44,7 @@ Static checks, per picture (they fail the run, exit 1): the share of the view
 outside the GBA screen that is unfilled (`black`), the GBA screen pushed
 off-centre with a mostly unfilled band on the other side (`place`), drawn
 content outside the GBA screen from another room than the GBA screen's
-(`foreign`, from the config's `regions CMD` / `regionkey EXPR`), and any
+(or one it was in a moment ago; not what is drawn past the edges; `foreign`, from the config's `regions CMD` / `regionkey EXPR`), and any
 unexplained background event. Limits: config `static NAME LIMIT ...`;
 `env NAME=VALUE` is passed to the emulator.
 
@@ -284,15 +284,17 @@ def sprite_flags(Aspr, Bspr, S, judge, gA, gB, reach, edge, older=()):
 
 # ------------------------------------------------------------ static (per picture)
 
+ROOM_LEAVE = 30     # frames the room the GBA screen left may stay drawn (the framing moves over)
 UNFILLED = 7       # the layer map's top id where nothing is drawn (outside the world / room)
 
-def static_check(B, lm, r, regions=None, chunk=(240, 160)):
+def static_check(B, lm, r, regions=None, chunk=(240, 160), left=()):
     """one picture, on its own: how much of the view outside the GBA screen is
     unfilled (black: the layer map's id 7, else luma < 6), whether the GBA
     screen is pushed to one side with an unfilled band on the other (the
     camera should keep it centred unless the world ends there), and how much
     of the drawn outside comes from another room than the GBA screen's
-    (regions: world chunk "cx,cy" -> room, from the scenario config)"""
+    (regions: world chunk "cx,cy" -> room, from the scenario config; left:
+    rooms the GBA screen was in just before, allowed too)"""
     W, H = B.size
     ox, oy = r["ox"], r["oy"]
     if W <= 240 and H <= 160: return {"wide": 0}
@@ -326,25 +328,30 @@ def static_check(B, lm, r, regions=None, chunk=(240, 160)):
                 l = lab(x, y)
                 if isinstance(l, int) and l >= 0: gl[l] = gl.get(l, 0) + 1
         home = max(gl, key=gl.get) if gl else None
+        here = set(gl) | set(left)   # (between two rooms both are drawn)
         nb = nf = 0; boxes = {}
-        npx = none.load(); opx = out.load()
+        # not level content: unfilled, and what goes on past the edges (bit 3)
+        skip = lm.point(lambda v: 255 if v & 8 or v & 7 == UNFILLED else 0) if lm is not None else none
+        npx = skip.load(); opx = out.load()
         for y in range(4, H, 8):
             for x in range(4, W, 8):
                 if not opx[x, y] or npx[x, y]: continue
                 nb += 1
                 l = lab(x, y)
-                if not (l == home or (isinstance(l, list) and home in l)):   # (a list: a wall chunk at the edge of these rooms)
+                if not (l in here if not isinstance(l, list) else here & set(l)):   # (a list: a wall chunk at the edge of these rooms)
                     nf += 1
                     k = (r["gx"] - ox + x) // cw, (r["gy"] - oy + y) // ch
                     boxes[k] = boxes.get(k, 0) + 1
         st["foreign"] = round(nf / max(1, nb), 4)
-        st["home_room"] = home
+        st["home_room"] = home; st["rooms"] = sorted(gl)
         if nf: st["foreign_chunks"] = sorted(f"{k[0]},{k[1]}" for k in boxes)[:12]
     return st
 
 def analyse(src, rows, history, keep=True, reach=SPRITE_REACH, edge=EDGE, regions_for=None):
     """src: sidecar rows as they come; rows: filled here. yields per picture: (index, flags, stats)"""
     hist = []      # (row index, RGB image, luma, black mask)
+    seen = []      # (frame, rooms under the GBA screen) of the last pictures
+    prev = None
     nl = lambda im: im.convert("L")
     for r in src:
         unwrap_add(rows, r)
@@ -356,7 +363,7 @@ def analyse(src, rows, history, keep=True, reach=SPRITE_REACH, edge=EDGE, region
             continue
         BL = nl(B)
         Bblack = BL.point(lambda v: 255 if v < 6 else 0)
-        Bspr = Bfill = lm = None   # sprites / gap fill, from the view's layer map (PREFIX_FRAME.layers.png) when there is one
+        Bspr = Bfill = lm = None   # sprites / past the edges, from the view's layer map (PREFIX_FRAME.layers.png) when there is one
         lp = r["png"][:-4] + ".layers.png"
         if os.path.exists(lp):
             lm = Image.open(lp).getchannel(0); lm.load()
@@ -364,7 +371,12 @@ def analyse(src, rows, history, keep=True, reach=SPRITE_REACH, edge=EDGE, region
             Bspr = lm.point(lambda v: 255 if v & 7 == SPRITE_LAYER or v >> 4 & 7 == SPRITE_LAYER else 0)   # blended sprites too
             Bfill = lm.point(lambda v: 255 if v & 8 else 0)
         flags, stats = [], {}
-        static = static_check(B, lm, r, regions_for(r) if regions_for else None)
+        if prev is not None and (abs(r["gx"] - prev["gx"]) > 24 * (r["frame"] - prev["frame"]) or abs(r["gy"] - prev["gy"]) > 24 * (r["frame"] - prev["frame"])):
+            seen = []   # a cut: nothing of the room before stays
+        prev = r
+        seen = [s for s in seen if r["frame"] - s[0] <= ROOM_LEAVE]
+        static = static_check(B, lm, r, regions_for(r) if regions_for else None, left=[x for s in seen for x in s[1]])
+        seen.append((r["frame"], static.get("rooms", [])))
         if hist and hist[-1][0] == i - 1 and B.size == hist[-1][1].size:
             j, A, AL, Ablack, Aspr = hist[-1]
             W, H = B.size
