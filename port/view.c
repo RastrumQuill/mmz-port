@@ -53,6 +53,7 @@ int view_w = SCREEN_W, view_h = SCREEN_H;   /* the view size asked for */
 int view_cells_left, view_cells_right, view_cells_up, view_cells_down;
 int view_active;                            /* the last frame was drawn wide */
 u32 *view_frame;                            /* view_w x view_h, 0x00RRGGBB */
+static u32 *under;                         /* the level's pixel where a sprite or the HUD is on top */
 u8 *view_layers;                            /* view_w x view_h: top | second << 4 (as ppu_layers; 5 backdrop) */
 
 /* the registers each GBA line was drawn with (DISPCNT to BLDY) */
@@ -1600,6 +1601,12 @@ static void render_row(int vy) {
 		}
 		dst[x] = to_rgb(c);
 		lay[x] = layer[0] | layer[1] << 4;
+		if (layer[0] == 0 || layer[0] == 4) {   /* under the HUD or a sprite: the level's own pixel (edges_fill) */
+			u16 u = backdrop;
+			for (int p = 3; p >= 0; p--) for (int bg = 3; bg > 0; bg--)
+				if (bgOn[bg] && bgPrio[bg] == p && !(bgRow[bg][x] & TRANSPARENT)) u = bgRow[bg][x];
+			under[(size_t)vy * w + x] = to_rgb(u);
+		}
 	}
 }
 
@@ -1846,8 +1853,10 @@ static void edges_fill(int w, int h, s32 left, s32 top) {
 					if (side >= 0) {
 						int m = best & 15; if (m > 7) m = 15 - m;   /* the last 8 pixels, back and forth */
 						int sx = side == 0 ? X0 - 1 - m : side == 1 ? X0 + 240 + m : x, sy = side == 2 ? Y0 - 1 - m : side == 3 ? Y0 + 160 + m : y;
-						int sl = sx >= 0 && sy >= 0 && sx < w && sy < h ? view_layers[(size_t)sy * w + sx] & 7 : 0;
-						if (sl >= 1 && sl <= 3) {   /* (not text boxes and sprites) */ c = view_frame[(size_t)sy * w + sx]; f = (FADE - best) * (far ? 224 : 160) / FADE; }
+						if (sx >= 0 && sy >= 0 && sx < w && sy < h) {
+							size_t k = (size_t)sy * w + sx; int sl = view_layers[k];
+							if (sl < 0x66) { c = (sl & 7) == 0 || (sl & 7) == 4 ? under[k] : view_frame[k]; f = (FADE - best) * (far ? 224 : 160) / FADE; }
+						}
 					}
 					#define MIX(s) (((c >> s & 255) * f + (to >> s & 255) * (256 - f)) >> 8 << s)
 					view_frame[i] = MIX(16) | MIX(8) | MIX(0);
@@ -1975,6 +1984,7 @@ static int view_render_frame(void) {
 	int w = view_w, h = view_h;
 	view_frame = realloc(view_frame, (size_t)w * h * 4);
 	view_layers = realloc(view_layers, (size_t)w * h);
+	under = realloc(under, (size_t)w * h * 4);
 	/* the GBA screen centred, the view kept inside the room where it is bigger:
 	   sideways in the room's box, then up/down in the room's rows under that
 	   span (not its bounding box: a corridor's room may hold a shaft far off),
