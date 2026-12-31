@@ -154,14 +154,20 @@ static const struct LayerPal kLayerPal[] = {
 /* chunks of a layer's layout (first..last, by the layout's address) whose art
    is made for another graphics set pair than some of the places they show at
    have: the GBA never shows them there, in the wide view they are garbage. They
-   are drawn with the pair they are made for; pair -1: not drawn */
-struct LayerArt { u32 map; u8 first, last; s16 pair; };
+   are drawn with the pair they are made for; pair -1: not drawn. top: their
+   pixel rows above it are not drawn (garbage with every pair). entry: only that
+   tile of the layout (0: all) */
+struct LayerArt { u32 map; u8 first, last; s16 pair; u8 top; u16 entry; };
 static const struct LayerArt kLayerArt[] = {
 	/* m5: the building over the platform the train leaves from. The layer
 	   goes away with the station; the roof (stage layer) would stay in the sky */
-	{ 0x082968A4, 0x2C, 0x2E, 0x06 },
+	{ 0x082968A4, 0x2C, 0x2E, 0x06, 80 },
 	{ 0x082968A4, 0x86, 0x88, 0x06 },
 	{ 0x0829659C, 0x28, 0x28, -1 },
 	/* m5: the sea behind the train, also behind the last cars (other sets) */
 	{ 0x08296BAC, 0x74, 0x76, 0x01 },
+	/* m11, m12 (area 5): solid rock right of the hangar, made for the floor
+	   above; with the cave's own colours it is a bright orange block */
+	{ 0x08298998, 0x4A, 0x4A, 0x43, .entry = 0x2001 },
+	{ 0x08298834, 0x4A, 0x4A, 0x43, .entry = 0x2001 },
 };

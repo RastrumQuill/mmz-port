@@ -29,6 +29,7 @@ extern "C" {
 }
 
 extern "C" int view_zoom_area, view_zoom_auto;
+extern "C" int view_asked_w, view_asked_h;   // the size asked for, before any zoom
 struct DebugState debug = { 0, 0, 0, 0x1F, 0, 0 };
 
 static SDL_Window *sWindow;
@@ -391,7 +392,8 @@ static void settings_window() {
 		if (ImGui::Checkbox("Zoom in where the rooms are smaller than the view", &fr)) settings.fitRooms = fr;
 		if (ImGui::IsItemHovered()) ImGui::SetTooltip("An area whose rooms are smaller than the view: the view zooms in until they fill it\n(one zoom for the area; it changes only through doors). Off: always the size asked for.");
 		bool is = settings.integerScale, sm = settings.smooth;
-		if (ImGui::Checkbox("Whole-number scaling only", &is)) settings.integerScale = is;
+		if (ImGui::Checkbox("Whole-number scaling", &is)) settings.integerScale = is;
+		if (ImGui::IsItemHovered()) ImGui::SetTooltip("The size of the picture in the window: whole multiples of the view only, from 2x up.\nOff: always as large as fits. A level or room zoomed in fills the same space.");
 		if (ImGui::Checkbox("Smooth (filtered) pixels", &sm)) settings.smooth = sm;
 	}
 	if (ImGui::CollapsingHeader("Sound", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -956,6 +958,7 @@ static void test_step() {
 	if (base < 0) base = sFrame < 1200 ? 1200 : sFrame + 60;
 	long F = sFrame - base;
 	// (windows that size themselves are hidden on their first frame)
+	if (F == -2) shot = 6;   // the window as the player sees it
 	if (F == 0) sShowSettings = true;
 	if (F == 3) shot = 1;
 	if (F == 4) { sShowSettings = false; sShowDebug = sShowFreezes = sShowSearch = sShowMemory = sShowPalette = true; }
@@ -1093,17 +1096,47 @@ static void overlay(bool toastOn) {
 extern "C" void ui_present(SDL_Texture *game) {
 	int ww, wh;
 	SDL_GetRendererOutputSize(sRenderer, &ww, &wh);
-	// the game picture (the GBA's 240x160 or the zoomed-out view): as large
-	// as fits, keeping its shape
+	// the game picture. The view asked for sets a box in the window; what is
+	// shown (that view, or one zoomed in for a level or a room) fills the box,
+	// so that zooming in makes things larger. "Whole-number scaling" is the
+	// box's: below 2x it would leave a small picture in a wide border, so there
+	// the box fills the window. The GBA's own picture may be larger than that
 	int tw, th;
 	SDL_QueryTexture(game, nullptr, nullptr, &tw, &th);
-	float s = ww / (float)tw < wh / (float)th ? ww / (float)tw : wh / (float)th;
-	if (settings.integerScale && s >= 1) s = (float)(int)s;
-	SDL_Rect dst = { (int)(ww - tw * s) / 2, (int)(wh - th * s) / 2, (int)(tw * s), (int)(th * s) };
-	SDL_SetTextureScaleMode(game, settings.smooth ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+	auto fit = [](float w, float h, int pw, int ph) { return w / pw < h / ph ? w / pw : h / ph; };
+	auto whole = [](float k) { return settings.integerScale && k >= 2 ? (float)(int)k : k; };
+	int aw = view_asked_w > 0 ? view_asked_w : tw, ah = view_asked_h > 0 ? view_asked_h : th;
+	float k = whole(fit(ww, wh, aw, ah));
+	float s = fit(aw * k, ah * k, tw, th);
+	if (tw == SCREEN_W && th == SCREEN_H) { float own = whole(fit(ww, wh, tw, th)); if (own > s) s = own; }
+	int dw = (int)(tw * s + 0.5f), dh = (int)(th * s + 0.5f);
+	SDL_Rect dst = { (ww - dw) / 2, (wh - dh) / 2, dw, dh };
+	SDL_Texture *from = game;
+	SDL_Rect src = { 0, 0, tw, th };
+	int up = (int)s < s - 0.001f ? (int)s + 1 : 1;
+	if (!settings.smooth && up > 1 && up <= 8) {
+		// not a whole number: enlarged to the next one first, then filtered
+		// down, so that all pixels look the same size (no shimmer in motion)
+		static SDL_Texture *big; static int bigW, bigH;
+		int nw = tw * up, nh = th * up;
+		if (!big || bigW < nw || bigH < nh) {
+			if (big) SDL_DestroyTexture(big);
+			bigW = (nw + 255) & ~255; bigH = (nh + 255) & ~255;
+			big = SDL_CreateTexture(sRenderer, SDL_PIXELFORMAT_RGB888, SDL_TEXTUREACCESS_TARGET, bigW, bigH);
+		}
+		if (big && SDL_SetRenderTarget(sRenderer, big) == 0) {
+			SDL_Rect all = { 0, 0, nw, nh };
+			SDL_SetTextureScaleMode(game, SDL_ScaleModeNearest);
+			SDL_RenderCopy(sRenderer, game, nullptr, &all);
+			SDL_SetRenderTarget(sRenderer, nullptr);
+			SDL_SetTextureScaleMode(big, SDL_ScaleModeLinear);
+			from = big; src = all;
+		}
+	}
+	if (from == game) SDL_SetTextureScaleMode(game, settings.smooth ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
 	SDL_SetRenderDrawColor(sRenderer, 0, 0, 0, 255);
 	SDL_RenderClear(sRenderer);
-	SDL_RenderCopy(sRenderer, game, nullptr, &dst);
+	SDL_RenderCopy(sRenderer, from, &src, &dst);
 	sGameDst = dst; sGameTexW = tw; sGameTexH = th;
 
 
